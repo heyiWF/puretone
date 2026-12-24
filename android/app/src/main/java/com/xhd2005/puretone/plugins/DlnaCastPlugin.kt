@@ -78,6 +78,7 @@ class DlnaCastPlugin : Plugin() {
         put("isTrial", state.isTrial)
         put("errorCode", state.errorCode)
         put("errorMessage", state.errorMessage)
+        put("trackSeq", state.trackSeq)
         put("device", state.device?.let { deviceToJs(it) } ?: JSONObject.NULL)
     }
 
@@ -209,6 +210,7 @@ class DlnaCastPlugin : Plugin() {
             mimeTypeHint = call.getString("mimeType")?.trim().orEmpty(),
             headers = parseHeaders(call.getObject("headers")),
             isTrial = call.getBoolean("isTrial", false) ?: false,
+            trackSeq = call.getInt("trackSeq") ?: 0,
         )
         pluginScope.launch {
             try {
@@ -220,6 +222,53 @@ class DlnaCastPlugin : Plugin() {
                         .put("ok", false)
                         .put("errorCode", "CAST_FAILED")
                         .put("errorMessage", e.message ?: "投放失败"),
+                )
+            }
+        }
+    }
+
+    @PluginMethod
+    fun switchTrack(call: PluginCall) {
+        val ctrl = ensureController()
+        if (!ctrl.isSupported()) {
+            unsupportedResolve(call)
+            return
+        }
+        val device = parseDevice(call.getObject("device"))
+        val url = call.getString("url")?.trim().orEmpty()
+        val title = call.getString("title")?.trim().orEmpty()
+        if (device == null || url.isEmpty() || title.isEmpty()) {
+            call.resolve(
+                JSObject()
+                    .put("ok", false)
+                    .put("errorCode", "INVALID_REQUEST")
+                    .put("errorMessage", "投放参数不完整"),
+            )
+            return
+        }
+        val request = DlnaCastRequest(
+            device = device,
+            url = url,
+            title = title,
+            artist = call.getString("artist")?.trim().orEmpty(),
+            album = call.getString("album")?.trim().orEmpty(),
+            coverUrl = call.getString("coverUrl")?.trim().orEmpty(),
+            durationMs = call.getDouble("durationMs")?.toLong() ?: 0L,
+            mimeTypeHint = call.getString("mimeType")?.trim().orEmpty(),
+            headers = parseHeaders(call.getObject("headers")),
+            isTrial = call.getBoolean("isTrial", false) ?: false,
+            trackSeq = call.getInt("trackSeq") ?: 0,
+        )
+        pluginScope.launch {
+            try {
+                val result = ctrl.switchTrack(request)
+                call.resolve(castResultToJs(result))
+            } catch (e: Exception) {
+                call.resolve(
+                    JSObject()
+                        .put("ok", false)
+                        .put("errorCode", "CAST_FAILED")
+                        .put("errorMessage", e.message ?: "切换投放曲目失败"),
                 )
             }
         }

@@ -96,11 +96,15 @@ class DlnaCastControllerTest {
     private class RecordingListener : DlnaCastController.Listener {
         val states = mutableListOf<DlnaCastState>()
         val progress = mutableListOf<DlnaProgress>()
+        val nearEnds = mutableListOf<DlnaCastState>()
         override fun onStateChanged(state: DlnaCastState) {
             states += state
         }
         override fun onProgress(progress: DlnaProgress) {
             this.progress += progress
+        }
+        override fun onNearEnd(state: DlnaCastState) {
+            nearEnds += state
         }
     }
 
@@ -381,6 +385,170 @@ class DlnaCastControllerTest {
             val search = controller.search(1000L)
             assertEquals("CASTING_ACTIVE", search.errorCode)
             assertTrue(transport.calls.none { it.startsWith("search") })
+        } finally {
+            controller.shutdown()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun nearEndFiresOncePerTrackAndResetsAfterSeek() = runBlocking {
+        val transport = FakeTransport()
+        val (controller, scope) = newController(transport)
+        val listener = RecordingListener().also { controller.addListener(it) }
+        try {
+            assertTrue(controller.cast(request(durationMs = 10_000L)).ok)
+            transport.progress = DlnaProgress(9_600L, 10_000L, DlnaTransportState.PLAYING)
+            controller.refreshNow()
+            assertEquals(1, listener.nearEnds.size)
+            controller.refreshNow()
+            assertEquals(1, listener.nearEnds.size)
+
+            transport.progress = DlnaProgress(1_000L, 10_000L, DlnaTransportState.PLAYING)
+            assertTrue(controller.seek(1_000L))
+            assertEquals(DlnaPhase.PLAYING, controller.currentState.phase)
+            assertEquals(1, listener.nearEnds.size)
+
+            transport.progress = DlnaProgress(9_500L, 10_000L, DlnaTransportState.PLAYING)
+            controller.refreshNow()
+            assertEquals(2, listener.nearEnds.size)
+        } finally {
+            controller.shutdown()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun nearEndAlsoDetectsPausedAtEofAfterPlaying() = runBlocking {
+        val transport = FakeTransport()
+        val (controller, scope) = newController(transport)
+        val listener = RecordingListener().also { controller.addListener(it) }
+        try {
+            assertTrue(controller.cast(request(durationMs = 10_000L)).ok)
+            transport.progress = DlnaProgress(9_000L, 10_000L, DlnaTransportState.PLAYING)
+            controller.refreshNow()
+            assertEquals(0, listener.nearEnds.size)
+
+            transport.progress = DlnaProgress(10_000L, 10_000L, DlnaTransportState.PAUSED)
+            val polled = controller.refreshNow()
+            assertEquals(DlnaPhase.PAUSED, polled.phase)
+            assertEquals(1, listener.nearEnds.size)
+            controller.refreshNow()
+            assertEquals(1, listener.nearEnds.size)
+        } finally {
+            controller.shutdown()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun switchTrackKeepsDeviceSessionAndResetsProgress() = runBlocking {
+        val transport = FakeTransport()
+        val (controller, scope) = newController(transport)
+        try {
+            assertTrue(controller.cast(request(durationMs = 200_000L)).ok)
+            transport.progress = DlnaProgress(5_000L, 200_000L, DlnaTransportState.PLAYING)
+            controller.refreshNow()
+            transport.calls.clear()
+
+            val nextRequest = request(durationMs = 180_000L).copy(
+                title = "七里香",
+                artist = "周杰伦",
+                trackSeq = 2,
+            )
+            val result = controller.switchTrack(nextRequest)
+            assertTrue(result.ok)
+            assertEquals("七里香", controller.currentState.title)
+            assertEquals(2, controller.currentState.trackSeq)
+            assertEquals(device.id, controller.currentState.device?.id)
+            assertEquals(0L, controller.currentState.positionMs)
+            assertEquals(180_000L, controller.currentState.durationMs)
+            assertEquals(35, controller.currentState.volume)
+            assertTrue(controller.isCasting)
+            assertEquals(DlnaPhase.PLAYING, controller.currentState.phase)
+            assertTrue(transport.calls.any { it == "connect:Redmi音箱Play:audio/mpeg" })
+        } finally {
+            controller.shutdown()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun switchTrackValidationFailureLeavesCurrentCastUntouched() = runBlocking {
+        val transport = FakeTransport()
+        val (controller, scope) = newController(transport)
+        try {
+            assertTrue(controller.cast(request()).ok)
+            transport.calls.clear()
+
+            val unsupported = controller.switchTrack(request(url = "http://cdn.example/track.wav", durationMs = 1000L).copy(trackSeq = 3))
+            assertFalse(unsupported.ok)
+            assertEquals("UNSUPPORTED_FORMAT", unsupported.errorCode)
+            assertTrue(controller.isCasting)
+            assertEquals("晴天", controller.currentState.title)
+
+            val headerBound = controller.switchTrack(
+                request(headers = mapOf("Referer" to "https://example.com")).copy(trackSeq = 4),
+            )
+            assertFalse(headerBound.ok)
+            assertEquals("UNSUPPORTED_HEADERS", headerBound.errorCode)
+            assertTrue(controller.isCasting)
+            assertTrue(transport.calls.none { it.startsWith("connect") })
+        } finally {
+            controller.shutdown()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun switchTrackConnectFailureEndsSessionWithError() = runBlocking {
+        val transport = FakeTransport()
+        val (controller, scope) = newController(transport)
+        try {
+            assertTrue(controller.cast(request()).ok)
+            transport.connectResult = false
+            val result = controller.switchTrack(request().copy(title = "失败曲目", trackSeq = 5))
+            assertFalse(result.ok)
+            assertEquals("CAST_FAILED", result.errorCode)
+            assertFalse(controller.isCasting)
+            assertEquals(DlnaPhase.ERROR, controller.currentState.phase)
+            assertTrue(transport.calls.contains("stop"))
+        } finally {
+            controller.shutdown()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun networkLossAbortsActiveCastWithDedicatedError() = runBlocking {
+        val transport = FakeTransport()
+        val (controller, scope) = newController(transport)
+        try {
+            assertTrue(controller.cast(request()).ok)
+            transport.calls.clear()
+            assertTrue(controller.abortForNetworkLoss())
+            assertFalse(controller.isCasting)
+            assertEquals(DlnaPhase.ERROR, controller.currentState.phase)
+            assertEquals("NETWORK_LOST", controller.currentState.errorCode)
+            assertTrue(transport.calls.contains("stop"))
+            assertFalse(controller.abortForNetworkLoss())
+        } finally {
+            controller.shutdown()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun remoteStopIsReportedWithoutEndingCastSession() = runBlocking {
+        val transport = FakeTransport()
+        val (controller, scope) = newController(transport)
+        try {
+            assertTrue(controller.cast(request()).ok)
+            transport.progress = DlnaProgress(12_000L, 214_000L, DlnaTransportState.STOPPED)
+            val polled = controller.refreshNow()
+            assertEquals(DlnaPhase.STOPPED, polled.phase)
+            assertTrue(controller.isCasting)
+            assertEquals(12_000L, polled.positionMs)
         } finally {
             controller.shutdown()
             scope.cancel()
