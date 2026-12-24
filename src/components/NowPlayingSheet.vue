@@ -2274,6 +2274,22 @@ onUnmounted(() => {
         >
           <div class="px-1">
             <div
+              v-if="player.isCasting && player.castTarget"
+              class="relative z-40 flex justify-center"
+              style="margin-bottom: -4px;">
+              <button
+                type="button"
+                class="px-2.5 py-0.5 rounded-[7px] bg-white/15 text-white/92 text-[10.5px] font-semibold tracking-wide border-0 inline-flex items-center gap-1 truncate am-tap"
+                data-np-cast-badge
+                @click.stop="ui.openCastSheet()"
+              >
+                <Icon :icon="iconCast" class="w-3 h-3 shrink-0 opacity-85" />
+                <span class="truncate">
+                  {{ player.castPhase === 'connecting' ? '连接中' : '投放中' }} · {{ player.castTarget.name }}
+                </span>
+              </button>
+            </div>
+            <div
               class="scrub-hit"
               @pointerdown="onScrubPointerDown"
               @pointermove="onScrubPointerMove"
@@ -2299,18 +2315,6 @@ onUnmounted(() => {
                 >
                   <Icon :icon="iconAdjustments" class="w-3 h-3 shrink-0 opacity-85" />
                   <span class="truncate">{{ player.sourceTag || t('audio.sheetTitle') }}</span>
-                </button>
-                <button
-                  v-if="player.isCasting && player.castTarget"
-                  type="button"
-                  class="px-2 py-0.5 rounded-[6px] bg-white/18 text-white/95 text-[10px] font-semibold tracking-wide border-0 inline-flex items-center gap-1 truncate am-tap shrink-0"
-                  data-np-cast-badge
-                  @click.stop="ui.openCastSheet()"
-                >
-                  <Icon :icon="iconCast" class="w-2.5 h-2.5 shrink-0" />
-                  <span class="truncate">
-                    {{ player.castPhase === 'connecting' ? '连接中' : '投放中' }} · {{ player.castTarget.name }}
-                  </span>
                 </button>
                 <span
                   v-if="
@@ -2592,6 +2596,23 @@ onUnmounted(() => {
               <!-- Scrubber -->
               <div class="w-full">
                 <div
+                  v-if="player.isCasting && player.castTarget"
+                  class="relative z-40 flex justify-center"
+                  style="margin-bottom: -4px;"
+                >
+                  <button
+                    type="button"
+                    class="px-2 py-0.5 rounded-[6px] bg-white/14 text-white/90 text-[10px] font-semibold tracking-wide border-0 inline-flex items-center gap-1 truncate am-tap"
+                    data-np-cast-badge
+                    @click.stop="ui.openCastSheet()"
+                  >
+                    <Icon :icon="iconCast" class="w-2.5 h-2.5 shrink-0" />
+                    <span class="truncate">
+                      {{ player.castPhase === 'connecting' ? '连接中' : '投放中' }} · {{ player.castTarget.name }}
+                    </span>
+                  </button>
+                </div>
+                <div
                   class="scrub-hit"
                   @pointerdown="onScrubPointerDown"
                   @pointermove="onScrubPointerMove"
@@ -2616,18 +2637,6 @@ onUnmounted(() => {
                       @click.stop="openAudioEffectSheet"
                     >
                       {{ player.sourceTag }}
-                    </button>
-                    <button
-                      v-if="player.isCasting && player.castTarget"
-                      type="button"
-                      class="px-2 py-0.5 rounded-[6px] bg-white/18 text-white/95 text-[10px] font-semibold tracking-wide border-0 inline-flex items-center gap-1 truncate am-tap shrink-0"
-                      data-np-cast-badge
-                      @click.stop="ui.openCastSheet()"
-                    >
-                      <Icon :icon="iconCast" class="w-2.5 h-2.5 shrink-0" />
-                      <span class="truncate">
-                        {{ player.castPhase === 'connecting' ? '连接中' : '投放中' }} · {{ player.castTarget.name }}
-                      </span>
                     </button>
                     <button
                       v-if="showChorusJump"

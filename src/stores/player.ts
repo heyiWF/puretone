@@ -536,8 +536,8 @@ export const usePlayerStore = defineStore('player', () => {
 
   let lastCastErrorToastAt = 0;
   let lastCastErrorToastMessage = '';
-  let preCastCurrentTimeMs = 0;
-  let preCastDurationMs = 0;
+  let castTrackSwitched = false;
+  let suppressCastResumeOnExit = false;
 
   function showCastErrorOnce(message: string, duration = 3600) {
     const clean = String(message || '').trim();
@@ -553,8 +553,8 @@ export const usePlayerStore = defineStore('player', () => {
     if (!state) return;
     if (state.casting && state.device) {
       if (!castTarget.value) {
-        preCastCurrentTimeMs = currentTimeMs.value;
-        preCastDurationMs = durationMs.value;
+        castTrackSwitched = false;
+        suppressCastResumeOnExit = false;
       }
       castTarget.value = state.device;
       castPhase.value = state.phase;
@@ -577,16 +577,17 @@ export const usePlayerStore = defineStore('player', () => {
       return;
     }
     const hadTarget = Boolean(castTarget.value);
+    const switchedTrack = castTrackSwitched;
+    const resumeAfterExit =
+      hadTarget &&
+      !suppressCastResumeOnExit &&
+      (isPlaying.value || castPhase.value === 'playing' || castPhase.value === 'buffering');
+    const castPosMs = Math.max(0, currentTimeMs.value);
     castTarget.value = null;
+    castTrackSwitched = false;
+    suppressCastResumeOnExit = false;
     castPhase.value = state.phase || 'idle';
     castVolume.value = -1;
-    if (hadTarget && currentSong.value) {
-      // Restore the local timeline snapshot; the renderer's EOF/seek must not leak into local UI.
-      currentTimeMs.value = preCastCurrentTimeMs;
-      lastSampleTimeMs.value = preCastCurrentTimeMs;
-      lastSampleAt.value = monotonicNow();
-      if (preCastDurationMs > 0) durationMs.value = preCastDurationMs;
-    }
     if (state.phase === 'error' && state.errorMessage) {
       isPlaying.value = false;
       isBuffering.value = false;
@@ -598,6 +599,19 @@ export const usePlayerStore = defineStore('player', () => {
         castPhase.value = 'idle';
       }
     }
+    if (!hadTarget || !currentSong.value) return;
+    if (switchedTrack) {
+      // The local deck still holds the pre-cast track; reload the current cast song
+      // and continue from the cast position (or stay paused if the cast was paused).
+      void loadAndPlayCurrent(resumeAfterExit, undefined, {
+        startPositionMs: Math.round(castPosMs),
+      });
+      return;
+    }
+    // Same track: native keeps the local deck and resumes it at this position.
+    currentTimeMs.value = castPosMs;
+    lastSampleTimeMs.value = castPosMs;
+    lastSampleAt.value = monotonicNow();
   }
 
   function blockWhileCasting(): boolean {
@@ -665,6 +679,7 @@ export const usePlayerStore = defineStore('player', () => {
         if (res?.errorMessage) showCastErrorOnce(res.errorMessage);
         return false;
       }
+      castTrackSwitched = false;
       return true;
     } catch (err: any) {
       const message = String(err?.message || err || '投放音源解析失败，请稍后重试');
@@ -2526,6 +2541,7 @@ export const usePlayerStore = defineStore('player', () => {
           if (res?.errorMessage) showCastErrorOnce(res.errorMessage);
           return false;
         }
+        castTrackSwitched = true;
         if (seq === trackSeq) {
           autoSkipStreak = 0;
           isPlaying.value = !res.state || res.state.phase === 'playing';
@@ -3036,6 +3052,7 @@ export const usePlayerStore = defineStore('player', () => {
     if (sleepTimerMode.value === 'track') {
       clearSleepTimer();
       isPlaying.value = false;
+      suppressCastResumeOnExit = true;
       await stopCasting();
       await echoPlayer.pause().catch(() => {});
       useUiStore().showToast('当前曲目已播完，晚安');
@@ -3920,7 +3937,10 @@ export const usePlayerStore = defineStore('player', () => {
   function getInterpolatedTimeMs(): number {
     if (!isPlaying.value || isBuffering.value) return currentTimeMs.value;
     if (lastSampleAt.value <= 0) return currentTimeMs.value;
-    const elapsed = Math.max(0, Math.min(450, monotonicNow() - lastSampleAt.value));
+    // Cast progress arrives from 1s DLNA polling; extrapolate across a full poll
+    // window so lyric karaoke time never freezes between remote state samples.
+    const maxExtrapolationMs = castTarget.value ? 1800 : 450;
+    const elapsed = Math.max(0, Math.min(maxExtrapolationMs, monotonicNow() - lastSampleAt.value));
     return currentTimeMs.value + elapsed * (playbackSpeed.value || 1);
   }
 

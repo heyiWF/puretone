@@ -386,6 +386,43 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
     );
   });
 
+  it('reloads the current cast song locally after switching and ending cast', async () => {
+    const player = usePlayerStore();
+    await player.hydrate();
+    const secondSong: Song = { ...SONG, id: 'song-2', title: '七里香' };
+    player.queue = [SONG, secondSong];
+    player.currentIndex = 0;
+    mocks.cast.mockResolvedValue({ ok: true, state: castState({ trackSeq: 0 }) });
+    mocks.resolvePlayableStream.mockResolvedValue({
+      url: 'http://fs.youthandroid2.kugou.com/202612241200/hash/track.mp3',
+      quality: '320',
+      sourceTag: '高品 320k',
+      isUnblocked: false,
+      headers: {},
+    });
+    expect(await player.startCasting(DEVICE)).toBe(true);
+    await player.next();
+    expect(player.currentIndex).toBe(1);
+    expect(mocks.switchTrack).toHaveBeenCalledTimes(1);
+    expect(mocks.echoLoad).not.toHaveBeenCalled();
+
+    player.currentTimeMs = 42_000;
+    const listener = mocks.castStateListeners[0];
+    listener({ state: castState({ casting: false, device: null, phase: 'idle' }) });
+    await vi.waitFor(() => {
+      expect(mocks.echoLoad).toHaveBeenCalled();
+    });
+    expect(mocks.echoLoad).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        metadata: expect.objectContaining({ title: '七里香' }),
+        startPositionMs: 42_000,
+        autoPlay: true,
+      }),
+    );
+    expect(player.isCasting).toBe(false);
+    expect(player.currentIndex).toBe(1);
+  });
+
   it('restarts the same cast track on near-end in repeat-one mode', async () => {
     const player = usePlayerStore();
     await player.hydrate();
@@ -500,6 +537,14 @@ describe('DLNA cast Phase 1 source contract guards', () => {
     expect(nowPlaying).toContain('data-np-cast-badge');
     expect(nowPlaying).toContain('v-if="dlnaSupported"');
     expect(nowPlaying).toContain('ui.openCastSheet()');
+    const badgeIndex = nowPlaying.indexOf('data-np-cast-badge');
+    const scrubIndex = nowPlaying.indexOf('class="scrub-hit"');
+    expect(badgeIndex).toBeGreaterThan(-1);
+    expect(badgeIndex).toBeLessThan(scrubIndex);
+    expect(nowPlaying).toContain('bg-white/15 text-white/92 text-[10.5px]');
+
+    const playerSrc = read('src/stores/player.ts');
+    expect(playerSrc).toContain('const maxExtrapolationMs = castTarget.value ? 1800 : 450');
   });
 });
 
@@ -512,6 +557,8 @@ describe('DLNA cast Phase 2 queue, session mapping and recovery contracts', () =
     expect(controller).toContain('NOT_CASTING');
     expect(controller).toContain('NETWORK_LOST');
     expect(controller).toContain('NEAR_END_PLAYING_MS');
+    expect(controller).toContain('ensureSwitchPlaying');
+    expect(controller).toContain('SWITCH_PLAY_FRESH_POSITION_MS');
     expect(controller).toContain('val trackSeq: Int = 0');
 
     const plugin = read('android/app/src/main/java/com/xhd2005/puretone/plugins/DlnaCastPlugin.kt');
@@ -528,6 +575,8 @@ describe('DLNA cast Phase 2 queue, session mapping and recovery contracts', () =
     expect(service).toContain('abortForNetworkLoss');
     expect(service).toContain('applyCastDspBypass');
     expect(service).toContain('bypass || castModeActive');
+    expect(service).toContain('castDidSwitchTrack');
+    expect(service).toContain('castLastPositionMs');
     expect(service).toContain('override fun getPlaybackState(): Int');
     expect(service).toContain('override fun getMediaMetadata(): MediaMetadata');
   });
