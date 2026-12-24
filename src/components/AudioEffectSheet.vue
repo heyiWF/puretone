@@ -538,14 +538,14 @@ watch(
             >
               <div class="w-10 h-1 rounded-full bg-[var(--text-tertiary)] opacity-45 mb-2" />
               <div class="w-full flex items-center justify-between gap-2 px-0.5">
-                <div class="flex items-center gap-2 min-w-0">
+                <div class="flex items-center gap-2 min-w-0 flex-1">
                   <Icon :icon="iconAdjustments" class="w-5 h-5 am-accent-text shrink-0" />
-                  <h3 class="text-[17px] font-bold text-[var(--text-primary)] leading-tight truncate m-0">
+                  <h3 class="text-[17px] font-bold text-[var(--text-primary)] leading-tight truncate m-0 min-w-0">
                     {{ t('audio.sheetTitle') }}
                   </h3>
                   <span
                     v-if="player.sourceTag"
-                    class="px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[10.5px] font-semibold am-accent-text truncate max-w-[34%]"
+                    class="px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] text-[10.5px] font-semibold am-accent-text shrink-0 whitespace-nowrap"
                   >
                     {{ player.sourceTag }}
                   </span>
