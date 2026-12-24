@@ -546,8 +546,14 @@ describe('DLNA cast Phase 2 queue, session mapping and recovery contracts', () =
     expect(bridge).toContain('trackSeq?: number');
 
     const sheet = read('src/components/DlnaCastSheet.vue');
-    expect(sheet).toContain('data-dlna-cast-prev');
-    expect(sheet).toContain('data-dlna-cast-next');
+    expect(sheet).toContain('data-dlna-cast-volume');
+    expect(sheet).toContain('data-dlna-cast-disconnect');
+    expect(sheet).not.toContain('data-dlna-cast-prev');
+    expect(sheet).not.toContain('data-dlna-cast-next');
+    expect(sheet).not.toContain('data-dlna-cast-toggle');
+    expect(sheet).not.toContain('data-dlna-cast-progress');
+    expect(sheet).not.toContain('单播 IP 兜底');
+    expect(sheet).not.toContain('投放开始时会自动暂停本机播放');
 
     const effectSheet = read('src/components/AudioEffectSheet.vue');
     expect(effectSheet).toContain('data-audio-cast-bypass');

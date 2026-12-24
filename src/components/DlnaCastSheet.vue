@@ -6,10 +6,6 @@ import iconX from '@iconify/icons-tabler/x';
 import iconRefresh from '@iconify/icons-tabler/refresh';
 import iconDeviceTv from '@iconify/icons-tabler/device-tv';
 import iconDeviceSpeaker from '@iconify/icons-tabler/device-speaker';
-import iconPlayerPlayFilled from '@iconify/icons-tabler/player-play-filled';
-import iconPlayerPauseFilled from '@iconify/icons-tabler/player-pause-filled';
-import iconPlayerTrackPrevFilled from '@iconify/icons-tabler/player-track-prev-filled';
-import iconPlayerTrackNextFilled from '@iconify/icons-tabler/player-track-next-filled';
 import iconUnlink from '@iconify/icons-tabler/unlink';
 import iconVolume from '@iconify/icons-tabler/volume';
 import { useDraggableSheet } from '@/composables/useDraggableSheet';
@@ -64,21 +60,7 @@ const castDotClass = computed(() =>
       ? 'bg-[#38bdf8] animate-pulse'
       : 'bg-[#ff9500]',
 );
-const progressPct = computed(() => {
-  const dur = Number(player.durationMs || 0);
-  if (dur <= 0) return 0;
-  return Math.max(0, Math.min(100, (Number(player.currentTimeMs || 0) / dur) * 100));
-});
-const canControlTransport = computed(() => Boolean(castDevice.value) && player.castPhase !== 'connecting');
-
 let volumeTimer: ReturnType<typeof setTimeout> | null = null;
-
-function formatMs(ms: number): string {
-  const total = Math.max(0, Math.floor((ms || 0) / 1000));
-  const m = Math.floor(total / 60);
-  const s = total % 60;
-  return `${m}:${String(s).padStart(2, '0')}`;
-}
 
 async function runSearch(unicastTargets: string[] = []) {
   if (searching.value || player.isCasting) return;
@@ -135,17 +117,6 @@ async function handleDisconnect() {
   } finally {
     disconnecting.value = false;
   }
-}
-
-function onSeekBarClick(event: MouseEvent) {
-  if (!canControlTransport.value) return;
-  const el = event.currentTarget as HTMLElement | null;
-  const dur = Number(player.durationMs || 0);
-  if (!el || dur <= 0) return;
-  const rect = el.getBoundingClientRect();
-  if (rect.width <= 0) return;
-  const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-  void player.seek(Math.round(dur * ratio));
 }
 
 function onVolumeInput(event: Event) {
@@ -298,74 +269,33 @@ onUnmounted(() => {
                 </span>
               </div>
 
-              <div class="mt-4 min-w-0">
-                <div class="text-[15px] font-semibold text-[var(--text-primary)] truncate">
-                  {{ player.currentSong?.title || '当前歌曲' }}
+              <div class="mt-4 pt-3.5 border-t" style="border-color: var(--hairline);">
+                <div class="flex items-center justify-between mb-2">
+                  <div class="text-[13px] font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5">
+                    <Icon :icon="iconVolume" class="w-4 h-4" />
+                    <span>设备音量</span>
+                  </div>
+                  <span class="text-[12px] font-semibold tabular-nums text-[var(--text-secondary)]">
+                    {{ volumeUi }}%
+                  </span>
                 </div>
-                <div class="text-[12.5px] text-[var(--text-secondary)] truncate mt-0.5">
-                  {{ player.currentSong?.artist || '' }}
-                </div>
-              </div>
-
-              <div class="mt-4">
-                <div
-                  class="h-1.5 w-full rounded-full overflow-hidden cursor-pointer"
-                  style="background: var(--bg-subtle);"
-                  data-dlna-cast-progress
-                  @click="onSeekBarClick"
-                >
-                  <div
-                    class="h-full rounded-full"
-                    :style="{ width: `${progressPct}%`, background: 'var(--accent)' }"
-                  />
-                </div>
-                <div class="flex items-center justify-between text-[11px] font-medium tabular-nums text-[var(--text-secondary)] mt-1.5">
-                  <span>{{ formatMs(player.currentTimeMs) }}</span>
-                  <span>{{ formatMs(player.durationMs) }}</span>
-                </div>
-              </div>
-            </div>
-
-            <div class="flex items-center justify-center gap-3">
-              <button
-                type="button"
-                class="w-11 h-11 rounded-full border-0 flex items-center justify-center am-tap disabled:opacity-40"
-                style="background: var(--bg-subtle); color: var(--text-primary);"
-                aria-label="上一首"
-                data-dlna-cast-prev
-                :disabled="!canControlTransport"
-                @click="player.previous()"
-              >
-                <Icon :icon="iconPlayerTrackPrevFilled" class="w-6 h-6" />
-              </button>
-              <button
-                type="button"
-                class="w-16 h-16 rounded-full border-0 flex items-center justify-center am-tap disabled:opacity-40"
-                style="background: var(--accent); color: var(--accent-fg);"
-                :disabled="!canControlTransport"
-                :aria-label="player.isPlaying ? '暂停投放' : '继续投放'"
-                data-dlna-cast-toggle
-                @click="player.togglePlay()"
-              >
-                <Icon
-                  :icon="player.isPlaying ? iconPlayerPauseFilled : iconPlayerPlayFilled"
-                  class="w-8 h-8"
+                <input
+                  type="range"
+                  min="0"
+                  max="100"
+                  step="1"
+                  class="dlna-volume-range w-full"
+                  :value="volumeUi"
+                  aria-label="设备音量"
+                  data-dlna-cast-volume
+                  @input="onVolumeInput"
+                  @change="onVolumeCommit"
                 />
-              </button>
+              </div>
+
               <button
                 type="button"
-                class="w-11 h-11 rounded-full border-0 flex items-center justify-center am-tap disabled:opacity-40"
-                style="background: var(--bg-subtle); color: var(--text-primary);"
-                aria-label="下一首"
-                data-dlna-cast-next
-                :disabled="!canControlTransport"
-                @click="player.next()"
-              >
-                <Icon :icon="iconPlayerTrackNextFilled" class="w-6 h-6" />
-              </button>
-              <button
-                type="button"
-                class="h-11 px-4 rounded-full border text-[13px] font-semibold am-tap inline-flex items-center gap-1.5 disabled:opacity-50"
+                class="mt-4 w-full h-11 rounded-[14px] border text-[13px] font-semibold am-tap inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
                 style="background: var(--tone-danger-bg); color: var(--tone-danger-fg); border-color: transparent;"
                 :disabled="disconnecting"
                 data-dlna-cast-disconnect
@@ -374,33 +304,6 @@ onUnmounted(() => {
                 <Icon :icon="iconUnlink" class="w-4 h-4" />
                 <span>{{ disconnecting ? '正在断开…' : '断开投放' }}</span>
               </button>
-            </div>
-
-            <div
-              class="rounded-[18px] p-4 border"
-              style="background: var(--bg-card); border-color: var(--hairline);"
-            >
-              <div class="flex items-center justify-between mb-2">
-                <div class="text-[13px] font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5">
-                  <Icon :icon="iconVolume" class="w-4 h-4" />
-                  <span>设备音量</span>
-                </div>
-                <span class="text-[12px] font-semibold tabular-nums text-[var(--text-secondary)]">
-                  {{ volumeUi }}%
-                </span>
-              </div>
-              <input
-                type="range"
-                min="0"
-                max="100"
-                step="1"
-                class="dlna-volume-range w-full"
-                :value="volumeUi"
-                aria-label="设备音量"
-                data-dlna-cast-volume
-                @input="onVolumeInput"
-                @change="onVolumeCommit"
-              />
             </div>
 
             <div class="text-[11.5px] leading-relaxed text-[var(--text-tertiary)] px-1">
@@ -510,9 +413,9 @@ onUnmounted(() => {
               class="rounded-[18px] p-3.5 border mt-auto"
               style="background: var(--bg-card); border-color: var(--hairline);"
             >
-              <div class="text-[12.5px] font-semibold text-[var(--text-primary)]">找不到设备？单播 IP 兜底</div>
+              <div class="text-[12.5px] font-semibold text-[var(--text-primary)]">找不到设备？</div>
               <div class="text-[11px] text-[var(--text-tertiary)] mt-0.5 mb-2 leading-relaxed">
-                适用于 AP 隔离或模拟器组播受限场景，填写音箱 / 电视的局域网 IP（SSDP 端口默认 1900）。
+                手动输入设备 IP 地址
               </div>
               <div class="flex items-center gap-2">
                 <input
@@ -540,10 +443,6 @@ onUnmounted(() => {
               <div v-if="manualError" class="text-[11.5px] mt-1.5" style="color: var(--tone-danger-fg);">
                 {{ manualError }}
               </div>
-            </div>
-
-            <div class="text-[11px] leading-relaxed text-[var(--text-tertiary)] px-1">
-              投放开始时会自动暂停本机播放，断开后恢复。当前版本仅支持在线直链音频（MP3 / AAC / M4A / FLAC），本地音乐与离线缓存暂不支持。
             </div>
           </div>
         </div>
