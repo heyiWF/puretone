@@ -31,6 +31,7 @@ class DlnaCastControllerTest {
         var seekResult = true
         var volumeResult = true
         var progress: DlnaProgress? = DlnaProgress(2_000L, 240_000L, DlnaTransportState.PLAYING)
+        var playResumesProgress: Boolean = false
         var remoteVolume: Int? = 35
         var lastConnectedMime = ""
         var lastConnectedUrl = ""
@@ -52,6 +53,9 @@ class DlnaCastControllerTest {
 
         override suspend fun play(): Boolean {
             calls += "play"
+            if (playResumesProgress) {
+                progress = progress?.copy(state = DlnaTransportState.PLAYING)
+            }
             return playResult
         }
 
@@ -450,6 +454,7 @@ class DlnaCastControllerTest {
             transport.progress = DlnaProgress(5_000L, 200_000L, DlnaTransportState.PLAYING)
             controller.refreshNow()
             transport.calls.clear()
+            transport.progress = DlnaProgress(0L, 180_000L, DlnaTransportState.PLAYING)
 
             val nextRequest = request(durationMs = 180_000L).copy(
                 title = "七里香",
@@ -467,6 +472,28 @@ class DlnaCastControllerTest {
             assertTrue(controller.isCasting)
             assertEquals(DlnaPhase.PLAYING, controller.currentState.phase)
             assertTrue(transport.calls.any { it == "connect:Redmi音箱Play:audio/mpeg" })
+        } finally {
+            controller.shutdown()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun switchTrackReissuesPlayWhenRendererSettlesPaused() = runBlocking {
+        val transport = FakeTransport()
+        val (controller, scope) = newController(transport)
+        try {
+            assertTrue(controller.cast(request(durationMs = 200_000L)).ok)
+            transport.progress = DlnaProgress(0L, 180_000L, DlnaTransportState.PAUSED)
+            transport.playResumesProgress = true
+            transport.calls.clear()
+
+            val result = controller.switchTrack(request(durationMs = 180_000L).copy(trackSeq = 3))
+            assertTrue(result.ok)
+            assertTrue(transport.calls.contains("play"))
+            assertFalse(transport.calls.contains("stop"))
+            assertEquals(DlnaPhase.PLAYING, controller.currentState.phase)
+            assertTrue(controller.isCasting)
         } finally {
             controller.shutdown()
             scope.cancel()

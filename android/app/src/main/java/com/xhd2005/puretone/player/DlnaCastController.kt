@@ -432,6 +432,7 @@ class DlnaCastController(
             sessionId = sessionSequence.incrementAndGet()
             currentSessionId = sessionId
         }
+        ensureSwitchPlaying()
         synchronized(pollLock) { pollFailures = 0 }
         synchronized(stateLock) { nearEndNotified = false }
         val playing = connecting.copy(
@@ -443,6 +444,36 @@ class DlnaCastController(
         publish(playing)
         if (pollJob?.isActive != true) startPolling(sessionId)
         DlnaCastResult(ok = true, state = playing)
+    }
+
+    /**
+     * Some renderers accept Play right after SetAVTransportURI but settle into
+     * PAUSED/STOPPED when the previous item finishes around the same time.
+     * Wait for the switch to settle and re-issue Play until the transport is
+     * actually PLAYING (or still transitioning).
+     */
+    private suspend fun ensureSwitchPlaying() {
+        repeat(SWITCH_PLAY_VERIFY_ATTEMPTS) { attempt ->
+            if (attempt > 0) delay(SWITCH_PLAY_VERIFY_DELAY_MS)
+            val progress = try {
+                transport.fetchProgress()
+            } catch (_: Exception) {
+                null
+            }
+            val state = progress?.state
+            when {
+                state == DlnaTransportState.PLAYING &&
+                    progress.positionMs <= SWITCH_PLAY_FRESH_POSITION_MS -> return
+                state == DlnaTransportState.PLAYING ||
+                    state == DlnaTransportState.BUFFERING -> Unit
+                else -> {
+                    try {
+                        transport.play()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
     }
 
     /** Ends an active cast after the phone loses its LAN network (Wi-Fi/ethernet). */
@@ -788,5 +819,8 @@ class DlnaCastController(
         private const val MAX_POLL_FAILURES = 3
         private const val NEAR_END_PLAYING_MS = 700L
         private const val NEAR_END_PAUSED_MS = 1500L
+        private const val SWITCH_PLAY_VERIFY_ATTEMPTS = 5
+        private const val SWITCH_PLAY_VERIFY_DELAY_MS = 300L
+        private const val SWITCH_PLAY_FRESH_POSITION_MS = 3_000L
     }
 }
