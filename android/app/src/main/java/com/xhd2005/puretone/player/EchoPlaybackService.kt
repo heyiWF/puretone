@@ -698,6 +698,121 @@ class EchoPlaybackService : MediaLibraryService() {
 
     private var mediaSession: MediaLibrarySession? = null
     private var colorOsLyricsPublisher: ColorOsLyricsPublisher? = null
+
+    // Thin DLNA cast bridge: local ExoPlayer stays loaded (paused) while the renderer plays.
+    @Volatile
+    private var dlnaCastController: DlnaCastController? = null
+    @Volatile
+    private var castModeActive: Boolean = false
+    private var castSavedPositionMs: Long = 0L
+    private var castSavedWasPlaying: Boolean = false
+    private var lastCastPhase: DlnaPhase? = null
+
+    private val dlnaCastListener = object : DlnaCastController.Listener {
+        override fun onStateChanged(state: DlnaCastState) {
+            mainHandler.post { handleDlnaCastStateChanged(state) }
+        }
+
+        override fun onProgress(progress: DlnaProgress) {
+            mainHandler.post { handleDlnaCastProgress(progress) }
+        }
+    }
+
+    private fun isCastPlaying(): Boolean =
+        castModeActive && dlnaCastController?.currentState?.phase == DlnaPhase.PLAYING
+
+    private fun enterDlnaCastMode() {
+        if (castModeActive) return
+        castModeActive = true
+        castSavedWasPlaying = isPlayerReady() && exoPlayer.isPlaying
+        castSavedPositionMs = if (isPlayerReady()) exoPlayer.currentPosition.coerceAtLeast(0L) else 0L
+        cancelFade()
+        cancelRetry()
+        cancelRecoveryFallback()
+        cancelEofAutonomousFallback()
+        upcomingPrecacheJob?.cancel()
+        nativeAutonomousJob?.cancel()
+        proactiveLookaheadJob?.cancel()
+        if (isPlayerReady()) {
+            try {
+                exoPlayer.pause()
+            } catch (_: Exception) {
+            }
+        }
+        stopTimeTicker()
+        releaseContinuousPlaybackLocks()
+        abandonServiceAudioFocus()
+        forceRefreshNotification()
+        syncWidgetState()
+        PlaybackFlightRecorder.record(
+            applicationContext,
+            "DLNA_CAST_START",
+            "seq=$currentTrackSeq pos=$castSavedPositionMs wasPlaying=$castSavedWasPlaying",
+        )
+    }
+
+    private fun exitDlnaCastMode(state: DlnaCastState) {
+        castModeActive = false
+        lastCastPhase = null
+        val resumeLocal = castSavedWasPlaying
+        val savedPos = castSavedPositionMs
+        castSavedWasPlaying = false
+        castSavedPositionMs = 0L
+        if (isPlayerReady() && savedPos > 0L) {
+            try {
+                exoPlayer.seekTo(savedPos)
+            } catch (_: Exception) {
+            }
+        }
+        if (resumeLocal) {
+            play()
+        } else {
+            if (!resumeLocal && isPlayerReady()) {
+                bridgeListener?.onStateChange(false, false, false, currentTrackSeq)
+                if (savedPos > 0L) {
+                    val endDurationMs = lastKnownStreamDurationMs.takeIf { it > 0L }
+                        ?: (currentMetadata?.durationMs ?: 0L)
+                    bridgeListener?.onTimeUpdate(savedPos, endDurationMs, false, currentTrackSeq)
+                }
+            }
+            forceRefreshNotification()
+        }
+        PlaybackFlightRecorder.record(
+            applicationContext,
+            "DLNA_CAST_END",
+            "seq=$currentTrackSeq code=${state.errorCode} resumeLocal=$resumeLocal",
+        )
+    }
+
+    private fun handleDlnaCastStateChanged(state: DlnaCastState) {
+        if (state.casting && !castModeActive) {
+            enterDlnaCastMode()
+        }
+        if (!state.casting) {
+            if (castModeActive) exitDlnaCastMode(state)
+            return
+        }
+        val previousPhase = lastCastPhase
+        lastCastPhase = state.phase
+        if (previousPhase != state.phase) {
+            val playing = state.phase == DlnaPhase.PLAYING
+            val buffering = state.phase == DlnaPhase.BUFFERING || state.phase == DlnaPhase.CONNECTING
+            bridgeListener?.onStateChange(playing, buffering, false, currentTrackSeq)
+            if (playing) {
+                bridgeListener?.onTimeUpdate(state.positionMs, state.durationMs, true, currentTrackSeq)
+            }
+        }
+    }
+
+    private fun handleDlnaCastProgress(progress: DlnaProgress) {
+        if (!castModeActive) return
+        val playing = progress.state == DlnaTransportState.PLAYING
+        lastPlayingPositionMs = progress.positionMs
+        if (progress.durationMs > 0L) {
+            lastKnownStreamDurationMs = progress.durationMs
+        }
+        bridgeListener?.onTimeUpdate(progress.positionMs, progress.durationMs, playing, currentTrackSeq)
+    }
     private var externalLyricsBridge: ExternalLyricsBridge? = null
     private var audioCacheDataSourceFactory: CacheDataSource.Factory? = null
     private var transitionWakeLock: PowerManager.WakeLock? = null
@@ -2292,6 +2407,11 @@ class EchoPlaybackService : MediaLibraryService() {
     override fun onCreate() {
         super.onCreate()
         activeService = this
+        dlnaCastController = DlnaCastRuntime.get(applicationContext).also { it.addListener(dlnaCastListener) }
+        val existingCast = dlnaCastController
+        if (existingCast != null && existingCast.isCasting) {
+            mainHandler.post { handleDlnaCastStateChanged(existingCast.currentState) }
+        }
 
         ensureMediaNotificationChannel()
         setMediaNotificationProvider(
@@ -2966,6 +3086,74 @@ class EchoPlaybackService : MediaLibraryService() {
         })
 
         val forwardingPlayer = object : ForwardingPlayer(player) {
+            override fun play() {
+                if (castModeActive) {
+                    dlnaCastController?.let { controller ->
+                        serviceScope.launch {
+                            try {
+                                controller.play()
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                    return
+                }
+                super.play()
+            }
+
+            override fun pause() {
+                if (castModeActive) {
+                    dlnaCastController?.let { controller ->
+                        serviceScope.launch {
+                            try {
+                                controller.pause()
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                    return
+                }
+                super.pause()
+            }
+
+            override fun setPlayWhenReady(playWhenReady: Boolean) {
+                if (castModeActive) {
+                    if (playWhenReady) play() else pause()
+                    return
+                }
+                super.setPlayWhenReady(playWhenReady)
+            }
+
+            override fun seekTo(positionMs: Long) {
+                if (castModeActive) {
+                    dlnaCastController?.let { controller ->
+                        serviceScope.launch {
+                            try {
+                                controller.seek(positionMs)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                    return
+                }
+                super.seekTo(positionMs)
+            }
+
+            override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+                if (castModeActive) {
+                    dlnaCastController?.let { controller ->
+                        serviceScope.launch {
+                            try {
+                                controller.seek(positionMs)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                    return
+                }
+                super.seekTo(mediaItemIndex, positionMs)
+            }
+
             override fun getPlaybackState(): Int {
                 val raw = super.getPlaybackState()
                 // FGS Shield: keep Media3 MediaNotificationManager in foreground (STATE_BUFFERING)
@@ -3083,7 +3271,10 @@ class EchoPlaybackService : MediaLibraryService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val keepAlive = isPlayerReady() && (effectiveIsPlaying() || isBackgroundTransitionActive())
+        val keepAlive = isPlayerReady() && (
+            effectiveIsPlaying() || isBackgroundTransitionActive() ||
+                castModeActive || dlnaCastController?.isCasting == true
+            )
         PlaybackFlightRecorder.record(applicationContext, "TASK_REMOVED", "keepAlive=$keepAlive")
         if (!keepAlive) {
             stopSelf()
@@ -3128,6 +3319,7 @@ class EchoPlaybackService : MediaLibraryService() {
         } catch (_: Exception) {
         }
         unregisterExternalAudioRouteMonitor()
+        dlnaCastController?.removeListener(dlnaCastListener)
         serviceScope.cancel()
         artworkMemoryCache.evictAll()
         artworkInFlight.clear()
@@ -4859,7 +5051,13 @@ class EchoPlaybackService : MediaLibraryService() {
                 "play" -> play()
                 "pause", "stop" -> pause()
                 "togglepause" -> mainHandler.post {
-                    if (isPlayerReady() && effectiveIsPlaying()) pause() else play()
+                    if (castModeActive) {
+                        if (isCastPlaying()) pause() else play()
+                    } else if (isPlayerReady() && effectiveIsPlaying()) {
+                        pause()
+                    } else {
+                        play()
+                    }
                 }
             }
         }
@@ -4878,12 +5076,30 @@ class EchoPlaybackService : MediaLibraryService() {
             android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
             android.view.KeyEvent.KEYCODE_HEADSETHOOK,
             -> {
-                if (isPlayerReady() && effectiveIsPlaying()) pause() else play()
+                if (castModeActive) {
+                    if (isCastPlaying()) pause() else play()
+                } else if (isPlayerReady() && effectiveIsPlaying()) {
+                    pause()
+                } else {
+                    play()
+                }
             }
         }
     }
 
     fun play() = mainHandler.post {
+        if (castModeActive) {
+            val controller = dlnaCastController
+            if (controller != null) {
+                serviceScope.launch {
+                    try {
+                        controller.play()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            return@post
+        }
         if (!isPlayerReady()) return@post
         requestServiceAudioFocus()
         acquireContinuousPlaybackLocks()
@@ -4900,6 +5116,18 @@ class EchoPlaybackService : MediaLibraryService() {
     }
 
     fun pause() = mainHandler.post {
+        if (castModeActive) {
+            val controller = dlnaCastController
+            if (controller != null) {
+                serviceScope.launch {
+                    try {
+                        controller.pause()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            return@post
+        }
         if (!isPlayerReady()) return@post
         pausedByTransientFocusLoss = false
         cancelEofAutonomousFallback()
@@ -5047,6 +5275,19 @@ class EchoPlaybackService : MediaLibraryService() {
     }
 
     fun stopPlayback() = mainHandler.post {
+        if (castModeActive || dlnaCastController?.isCasting == true) {
+            castSavedWasPlaying = false
+            castSavedPositionMs = 0L
+            val controller = dlnaCastController
+            if (controller != null) {
+                serviceScope.launch {
+                    try {
+                        controller.disconnect()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
         cancelFade()
         cancelRetry()
         cancelRecoveryFallback()
@@ -5221,6 +5462,18 @@ class EchoPlaybackService : MediaLibraryService() {
     }
 
     fun seekTo(positionMs: Long) = mainHandler.post {
+        if (castModeActive) {
+            val controller = dlnaCastController
+            if (controller != null) {
+                serviceScope.launch {
+                    try {
+                        controller.seek(positionMs)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            return@post
+        }
         if (!isPlayerReady()) return@post
         val safePos = positionMs.coerceAtLeast(0L)
         lastPlayingPositionMs = safePos
