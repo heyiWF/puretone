@@ -1,0 +1,221 @@
+--- a/app/src/main/java/com/yinnho/upnpcast/DLNACast.kt
++++ b/app/src/main/java/com/yinnho/upnpcast/DLNACast.kt
+@@ -165,6 +165,14 @@
+     }
+ 
+     /**
++     * Phase 0 test hook: extra unicast M-SEARCH targets ("ip" or "ip:port") for
++     * environments where SSDP multicast is isolated (e.g. emulator NAT).
++     */
++    fun setUnicastSearchTargets(targets: List<String>) {
++        engine?.setUnicastSearchTargets(targets)
++    }
++
++    /**
+      * Get current casting state
+      */
+     fun getState(): State = engine?.getCurrentState() ?: State(
+--- a/app/src/main/java/com/yinnho/upnpcast/internal/core/CoreManager.kt
++++ b/app/src/main/java/com/yinnho/upnpcast/internal/core/CoreManager.kt
+@@ -262,6 +262,11 @@
+         LocalCastManager.castLocalFile(appContext, filePath, getController(remoteDevice), title, options)
+     }
+ 
++    fun setUnicastSearchTargets(targets: List<String>) {
++        Log.i(TAG, "Phase0: unicast targets=$targets")
++        ssdpDiscovery.unicastTargets = targets
++    }
++
+     /**
+      * Get all discovered devices
+      */
+--- a/app/src/main/java/com/yinnho/upnpcast/internal/core/UpnpHttp.kt
++++ b/app/src/main/java/com/yinnho/upnpcast/internal/core/UpnpHttp.kt
+@@ -79,6 +79,7 @@
+             connection.connectTimeout = connectTimeoutMs
+             connection.readTimeout = readTimeoutMs
+ 
++            android.util.Log.d("UpnpHttp", "Phase0: POST $url action=$soapAction body=${body.take(700)}")
+             connection.outputStream.use { outputStream ->
+                 OutputStreamWriter(outputStream, "UTF-8").use { writer ->
+                     writer.write(soapEnvelope(body))
+@@ -91,6 +92,10 @@
+                     reader.readText()
+                 }
+             } else {
++                val errBody = try {
++                    connection.errorStream?.bufferedReader()?.use { it.readText() }
++                } catch (_: Exception) { null }
++                android.util.Log.e("UpnpHttp", "Phase0: POST $url -> HTTP ${connection.responseCode} action=$soapAction body=${errBody?.take(500)}")
+                 null
+             }
+         } catch (e: Exception) {
+@@ -100,6 +105,8 @@
+         }
+     }
+ 
++    // Phase 0: XML declaration must start at byte 0; multi-line bodies defeat trimIndent(),
++    // leaving leading whitespace that strict renderers (MiAir) reject with UPnP 501/500.
+     fun soapEnvelope(body: String): String = """
+         <?xml version="1.0" encoding="utf-8"?>
+         <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+@@ -107,5 +114,5 @@
+                 $body
+             </s:Body>
+         </s:Envelope>
+-    """.trimIndent()
++    """.trimIndent().trim()
+ }
+--- a/app/src/main/java/com/yinnho/upnpcast/internal/discovery/SsdpDeviceDiscovery.kt
++++ b/app/src/main/java/com/yinnho/upnpcast/internal/discovery/SsdpDeviceDiscovery.kt
+@@ -44,6 +44,9 @@
+         )
+     }
+ 
++    @Volatile
++    var unicastTargets: List<String> = emptyList()
++
+     private val isShutdown = AtomicBoolean(false)
+     private val isListening = AtomicBoolean(false)
+     private var socket: MulticastSocket? = null
+@@ -81,6 +84,7 @@
+             newSocket.timeToLive = 4
+             newSocket.joinGroup(multicastGroup, null)
+             socket = newSocket
++            Log.d(tag, "Phase0: socket ready localPort=${newSocket.localPort}")
+         } catch (e: Exception) {
+             Log.e(tag, "Failed to initialize socket", e)
+             try {
+@@ -138,15 +142,17 @@
+         if (isShutdown.get()) return
+ 
+         try {
+-            val message = """
+-                M-SEARCH * HTTP/1.1
+-                HOST: $MULTICAST_ADDRESS:$MULTICAST_PORT
+-                MAN: "ssdp:discover"
+-                MX: 3
+-                ST: $target
+-                USER-AGENT: UPnPCast/1.0
+-
+-            """.trimIndent()
++            // Phase 0: SSDP requires CRLF line endings; strict renderers (MiAir) ignore LF-only requests
++            val message = listOf(
++                "M-SEARCH * HTTP/1.1",
++                "HOST: $MULTICAST_ADDRESS:$MULTICAST_PORT",
++                "MAN: \"ssdp:discover\"",
++                "MX: 3",
++                "ST: $target",
++                "USER-AGENT: UPnPCast/1.0",
++                "",
++                ""
++            ).joinToString("\r\n")
+ 
+             val bytes = message.toByteArray(Charsets.UTF_8)
+             val packet = DatagramPacket(
+@@ -157,6 +163,14 @@
+             )
+ 
+             socket?.send(packet)
++
++            unicastTargets.forEach { targetSpec ->
++                val host = targetSpec.substringBefore(':')
++                val port = targetSpec.substringAfter(':', "").toIntOrNull() ?: MULTICAST_PORT
++                val unicast = DatagramPacket(bytes, bytes.size, InetAddress.getByName(host), port)
++                socket?.send(unicast)
++                Log.d(tag, "Phase0: unicast M-SEARCH sent to $host:$port from localPort=${socket?.localPort}")
++            }
+         } catch (e: Exception) {
+             Log.e(tag, "Failed to send search request: $target", e)
+         }
+@@ -186,6 +200,7 @@
+                     } catch (e: java.net.SocketTimeoutException) {
+                         // Expected between packets; keep listening
+                     } catch (e: Exception) {
++                        Log.w(tag, "Phase0: listener loop exit", e)
+                         break
+                     }
+                 }
+@@ -206,6 +221,7 @@
+         try {
+             val message = String(packet.data, 0, packet.length, Charsets.UTF_8)
+             val fromAddress = packet.address
++            Log.d(tag, "Phase0: packet from ${packet.address}:${packet.port} len=${packet.length} head=${message.lineSequence().firstOrNull()}")
+             
+             when {
+                 message.startsWith("HTTP/1.1 200 OK", ignoreCase = true) -> {
+--- a/app-demo/src/main/java/com/yinnho/upnpcast/demo/MainActivity.kt
++++ b/app-demo/src/main/java/com/yinnho/upnpcast/demo/MainActivity.kt
+@@ -7,6 +7,7 @@
+ import android.os.Looper
+ import android.util.Log
+ import androidx.lifecycle.lifecycleScope
++import kotlinx.coroutines.delay
+ import kotlinx.coroutines.launch
+ import android.view.Gravity
+ import android.view.Menu
+@@ -42,6 +43,8 @@
+         
+         // 初始化
+         DLNACast.init(this)
++        // Phase 0 test hook: MuMu emulator NAT isolates SSDP multicast; target the LAN renderer via unicast M-SEARCH
++        DLNACast.setUnicastSearchTargets(listOf("192.168.23.5:1900"))
+         
+         log("🏠 UPnPCast Demo 启动")
+         log("📱 单一导入解决所有问题: import com.yinnho.upnpcast.DLNACast")
+@@ -79,7 +82,8 @@
+             "🔍 搜索设备" to { searchDevices() },
+             "🎬 测试投屏" to { testCasting() },
+             "📊 获取状态" to { getState() },
+-            "🎮 媒体控制" to { showMediaControls() }
++            "🎮 媒体控制" to { showMediaControls() },
++            "🧪 Phase0 酷狗MP3投放" to { castPhase0Mp3() }
+         )
+ 
+         buttons.forEach { (text, action) ->
+@@ -423,6 +427,45 @@
+         }
+     }
+ 
++    private fun castPhase0Mp3() {
++        val file = java.io.File(filesDir, "phase0.txt")
++        if (!file.exists()) {
++            log("Phase0: missing ${file.absolutePath}")
++            return
++        }
++        val lines = file.readLines().filter { it.isNotBlank() }
++        val title = lines.getOrNull(0) ?: "Phase0 MP3"
++        val url = lines.getOrNull(1) ?: return
++        log("Phase0: title=$title url=$url")
++        statusView.text = "状态: Phase0 搜索并投放..."
++        lifecycleScope.launch {
++            try {
++                val devices = DLNACast.search(timeout = 5000)
++                log("Phase0: devices=" + devices.joinToString { "${it.name}@${it.address}(tv=${it.isTV})" })
++                val target = devices.firstOrNull()
++                if (target == null) {
++                    log("Phase0: no devices found")
++                    runOnUiThread { statusView.text = "Phase0: 未发现设备" }
++                    return@launch
++                }
++                discoveredDevices.clear()
++                discoveredDevices.addAll(devices)
++                runOnUiThread { updateDeviceList() }
++                val ok = DLNACast.castToDevice(target, url, title)
++                log("Phase0: castToDevice ok=$ok device=${target.name}")
++                if (ok) {
++                    delay(2500)
++                    val st = DLNACast.getPlaybackState()
++                    val prog = DLNACast.getProgressRealtime()
++                    log("Phase0: afterCast state=$st progress=$prog")
++                }
++                runOnUiThread { statusView.text = if (ok) "Phase0: 投放成功" else "Phase0: 投放失败" }
++            } catch (e: Exception) {
++                log("Phase0: exception ${e.message}")
++            }
++        }
++    }
++
+     private fun getState() {
+         val state = DLNACast.getState()
+         log("📊 当前状态:")

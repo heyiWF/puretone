@@ -1,0 +1,34 @@
+# Phase 0 test renderer (LAN endpoint)
+
+SSDP response (M-SEARCH, CRLF required):
+  source: 192.168.23.5:1900
+  SERVER: MiAir/1.0 UPnP/1.0
+  ST: urn:schemas-upnp-org:device:MediaRenderer:1
+  USN: uuid:28155b49-1f1d-573d-a905-fb457eb887e5::urn:schemas-upnp-org:device:MediaRenderer:1
+  LOCATION: http://192.168.23.5:8200/device/28155b49-1f1d-573d-a905-fb457eb887e5/description.xml
+
+Device description:
+  friendlyName: Redmi音箱Play
+  manufacturer: MiAir (https://github.com/KiriChen-Wind/MiAir)
+  modelDescription: MiAir - Xiaomi Speaker DLNA Audio Renderer
+  modelName: MiAir Speaker
+  deviceType: urn:schemas-upnp-org:device:MediaRenderer:1
+  dlna:X_DLNADOC: DMR-1.50
+  dlna:X_DLNACAP: audio-only
+  qq:X_QPlay_SoftwareCapability: QPlay:2
+  services: AVTransport:1, RenderingControl:1, ConnectionManager:1
+  HTTP Server header: Python/3.12 aiohttp/3.14.5
+
+ConnectionManager.GetProtocolInfo Sink:
+  http-get:*:audio/mpeg:*,http-get:*:audio/mp3:*,http-get:*:audio/mp4:*,http-get:*:audio/ogg:*,http-get:*:audio/flac:*,http-get:*:audio/x-flac:*,http-get:*:audio/wav:*,http-get:*:audio/x-wav:*,http-get:*:audio/aac:*,http-get:*:audio/x-aac:*,http-get:*:audio/x-m4a:*,http-get:*:audio/x-ms-wma:*,http-get:*:audio/L16:*,http-get:*:audio/vnd.dlna.adts:*,http-get:*:audio/ape:*,http-get:*:audio/*:*
+
+AVTransport.GetDeviceCapabilities:
+  PlayMedia: NETWORK
+  RecMedia: NOT_IMPLEMENTED
+  RecQualityModes: NOT_IMPLEMENTED
+
+Observed quirks:
+  - SSDP M-SEARCH must use CRLF line endings; LF-only request is silently ignored.
+  - SOAP body must be valid XML with the XML declaration at byte 0; leading whitespace yields HTTP 500 / UPnPError 501 "Play failed".
+  - AVTransport.Stop returns HTTP 200 but transport state may remain PAUSED_PLAYBACK (media stays loaded).
+  - When playback reaches the end, state becomes PAUSED_PLAYBACK at RelTime == TrackDuration.
