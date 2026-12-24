@@ -8,6 +8,8 @@ import iconDeviceTv from '@iconify/icons-tabler/device-tv';
 import iconDeviceSpeaker from '@iconify/icons-tabler/device-speaker';
 import iconPlayerPlayFilled from '@iconify/icons-tabler/player-play-filled';
 import iconPlayerPauseFilled from '@iconify/icons-tabler/player-pause-filled';
+import iconPlayerTrackPrevFilled from '@iconify/icons-tabler/player-track-prev-filled';
+import iconPlayerTrackNextFilled from '@iconify/icons-tabler/player-track-next-filled';
 import iconUnlink from '@iconify/icons-tabler/unlink';
 import iconVolume from '@iconify/icons-tabler/volume';
 import { useDraggableSheet } from '@/composables/useDraggableSheet';
@@ -182,7 +184,7 @@ watch(
 watch(
   () => player.isCasting,
   (now, before) => {
-    if (before && !now && ui.castSheetOpen && player.castPhase === 'idle') {
+    if (before && !now && ui.castSheetOpen && (player.castPhase === 'idle' || player.castPhase === 'error')) {
       devices.value = [];
       hasSearched.value = false;
       void runSearch();
@@ -324,7 +326,18 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div class="flex items-center justify-center gap-5">
+            <div class="flex items-center justify-center gap-3">
+              <button
+                type="button"
+                class="w-11 h-11 rounded-full border-0 flex items-center justify-center am-tap disabled:opacity-40"
+                style="background: var(--bg-subtle); color: var(--text-primary);"
+                aria-label="上一首"
+                data-dlna-cast-prev
+                :disabled="!canControlTransport"
+                @click="player.previous()"
+              >
+                <Icon :icon="iconPlayerTrackPrevFilled" class="w-6 h-6" />
+              </button>
               <button
                 type="button"
                 class="w-16 h-16 rounded-full border-0 flex items-center justify-center am-tap disabled:opacity-40"
@@ -338,6 +351,17 @@ onUnmounted(() => {
                   :icon="player.isPlaying ? iconPlayerPauseFilled : iconPlayerPlayFilled"
                   class="w-8 h-8"
                 />
+              </button>
+              <button
+                type="button"
+                class="w-11 h-11 rounded-full border-0 flex items-center justify-center am-tap disabled:opacity-40"
+                style="background: var(--bg-subtle); color: var(--text-primary);"
+                aria-label="下一首"
+                data-dlna-cast-next
+                :disabled="!canControlTransport"
+                @click="player.next()"
+              >
+                <Icon :icon="iconPlayerTrackNextFilled" class="w-6 h-6" />
               </button>
               <button
                 type="button"
@@ -380,7 +404,7 @@ onUnmounted(() => {
             </div>
 
             <div class="text-[11.5px] leading-relaxed text-[var(--text-tertiary)] px-1">
-              投放期间手机仅发送控制指令，本机 DSP / EQ / 无缝播放不生效；断开后自动恢复本机播放进度。当前版本仅支持在线直链音频（MP3 / AAC / M4A / FLAC）。
+              投放期间手机仅发送控制指令，本机 DSP / EQ / 空间音效 / 响度均衡已旁路不生效；进度、歌词与队列自动连播随远端同步，断开后自动恢复本机播放进度。当前版本仅支持在线直链音频（MP3 / AAC / M4A / FLAC）。
             </div>
           </div>
 

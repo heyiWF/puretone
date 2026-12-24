@@ -31,6 +31,7 @@ export interface DlnaCastState {
   isTrial: boolean;
   errorCode: string;
   errorMessage: string;
+  trackSeq?: number;
 }
 
 export interface DlnaCastRequest {
@@ -44,6 +45,7 @@ export interface DlnaCastRequest {
   mimeType?: string;
   headers?: Record<string, string>;
   isTrial?: boolean;
+  trackSeq?: number;
 }
 
 export interface DlnaCastSearchResult {
@@ -64,6 +66,7 @@ export interface DlnaCastPluginInterface {
   getState(): Promise<{ state: DlnaCastState }>;
   search(options?: { timeoutMs?: number; unicastTargets?: string[] }): Promise<DlnaCastSearchResult>;
   cast(options: DlnaCastRequest): Promise<DlnaCastResult>;
+  switchTrack(options: DlnaCastRequest): Promise<DlnaCastResult>;
   control(options: {
     action: 'play' | 'pause' | 'seek' | 'volume';
     positionMs?: number;
@@ -203,6 +206,21 @@ export const dlnaCast = {
       };
     } catch (err: any) {
       return { ok: false, errorCode: 'CAST_FAILED', errorMessage: err?.message || '投放失败' };
+    }
+  },
+
+  async switchTrack(request: DlnaCastRequest): Promise<DlnaCastResult> {
+    if (!isAndroidNative()) return fallbackUnsupported();
+    try {
+      const res = await DlnaCastNative.switchTrack(request);
+      return {
+        ok: Boolean(res?.ok),
+        state: res?.state,
+        errorCode: res?.errorCode || '',
+        errorMessage: res?.errorMessage || '',
+      };
+    } catch (err: any) {
+      return { ok: false, errorCode: 'CAST_FAILED', errorMessage: err?.message || '切换投放曲目失败' };
     }
   },
 

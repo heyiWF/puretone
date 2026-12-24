@@ -9,12 +9,16 @@ const mocks = vi.hoisted(() => ({
   getState: vi.fn().mockResolvedValue({ state: null }),
   addListener: vi.fn().mockResolvedValue(null),
   cast: vi.fn(),
+  switchTrack: vi.fn(),
   disconnect: vi.fn(),
   setVolume: vi.fn().mockResolvedValue({ ok: true }),
   resolvePlayableStream: vi.fn(),
   clearCachedResolvedStream: vi.fn(),
   echoPlay: vi.fn().mockResolvedValue(undefined),
   echoPause: vi.fn().mockResolvedValue(undefined),
+  echoLoad: vi.fn().mockResolvedValue(undefined),
+  mediaCommandHandlers: [] as Array<(ev: { command: string; positionMs?: number }) => void>,
+  castStateListeners: [] as Array<(ev: { state: any }) => void>,
 }));
 
 vi.mock('@/native/dlnaCast', async (importOriginal) => {
@@ -24,8 +28,12 @@ vi.mock('@/native/dlnaCast', async (importOriginal) => {
     dlnaCast: {
       isSupported: () => mocks.isSupported(),
       getState: () => mocks.getState(),
-      addListener: () => mocks.addListener(),
+      addListener: (cb: any) => {
+        mocks.castStateListeners.push(cb);
+        return Promise.resolve(null);
+      },
       cast: (...args: any[]) => mocks.cast(...args),
+      switchTrack: (...args: any[]) => mocks.switchTrack(...args),
       disconnect: (...args: any[]) => mocks.disconnect(...args),
       setVolume: (...args: any[]) => mocks.setVolume(...args),
       search: vi.fn().mockResolvedValue({ devices: [] }),
@@ -69,8 +77,27 @@ vi.mock('@/native/echoPlayer', () => ({
     syncNativePlaybackContext: vi.fn().mockResolvedValue(undefined),
     syncFullQueueCatalog: vi.fn().mockResolvedValue(undefined),
     syncCarBrowseCollections: vi.fn().mockResolvedValue(undefined),
-    load: vi.fn().mockResolvedValue(undefined),
+    load: (...args: any[]) => mocks.echoLoad(...args),
     syncUpcomingTracks: vi.fn().mockResolvedValue(undefined),
+    onTimeUpdate: vi.fn().mockResolvedValue(undefined),
+    onStateChange: vi.fn().mockResolvedValue(undefined),
+    onError: vi.fn().mockResolvedValue(undefined),
+    onPlaybackRecovery: vi.fn().mockResolvedValue(undefined),
+    onMediaCommand: vi.fn(async (cb: any) => {
+      mocks.mediaCommandHandlers.push(cb);
+      return undefined;
+    }),
+    onTrackAutoAdvanced: vi.fn().mockResolvedValue(undefined),
+    onLoudnessStats: vi.fn().mockResolvedValue(undefined),
+    onSleepTimerEnded: vi.fn().mockResolvedValue(undefined),
+    onExclusiveAudioStatus: vi.fn().mockResolvedValue(undefined),
+    onAudioSpec: vi.fn().mockResolvedValue(undefined),
+    getExclusiveAudioStatus: vi.fn().mockResolvedValue(null),
+    getState: vi.fn().mockResolvedValue(null),
+    clearSleepTimer: vi.fn().mockResolvedValue(undefined),
+    setSleepTimer: vi.fn().mockResolvedValue(undefined),
+    fadeOutAndPause: vi.fn().mockResolvedValue(undefined),
+    crossfadeToTrack: vi.fn().mockResolvedValue(undefined),
   },
 }));
 
@@ -173,7 +200,20 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
     mocks.setVolume.mockResolvedValue({ ok: true });
     mocks.echoPlay.mockResolvedValue(undefined);
     mocks.echoPause.mockResolvedValue(undefined);
+    mocks.echoLoad.mockResolvedValue(undefined);
     mocks.clearCachedResolvedStream.mockReset();
+    mocks.mediaCommandHandlers.length = 0;
+    mocks.castStateListeners.length = 0;
+    mocks.switchTrack.mockImplementation(async (req: any) => ({
+      ok: true,
+      state: castState({
+        title: req.title,
+        artist: req.artist || '',
+        durationMs: req.durationMs || 214000,
+        trackSeq: req.trackSeq || 0,
+        positionMs: 0,
+      }),
+    }));
   });
 
   it('resolves a fresh direct URL and casts MIME/headers to the native plugin', async () => {
@@ -265,7 +305,7 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
     expect(mocks.cast).toHaveBeenCalledWith(expect.objectContaining({ isTrial: true }));
   });
 
-  it('routes play/pause through echoPlayer while casting and blocks queue switching', async () => {
+  it('routes play/pause through echoPlayer and switches cast tracks on next/previous (Phase 2)', async () => {
     const player = usePlayerStore();
     player.queue = [SONG, { ...SONG, id: 'song-2', title: '七里香' }];
     player.currentIndex = 0;
@@ -275,6 +315,7 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
       quality: '320',
       sourceTag: '高品 320k',
       isUnblocked: false,
+      headers: {},
     });
     expect(await player.startCasting(DEVICE)).toBe(true);
     player.isPlaying = false;
@@ -287,9 +328,22 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
     expect(mocks.echoPause).toHaveBeenCalledTimes(1);
 
     await player.next();
-    expect(player.currentIndex).toBe(0);
+    expect(player.currentIndex).toBe(1);
+    expect(mocks.switchTrack).toHaveBeenCalledWith(
+      expect.objectContaining({
+        device: DEVICE,
+        title: '七里香',
+        trackSeq: 1,
+      }),
+    );
+    expect(mocks.echoLoad).not.toHaveBeenCalled();
+
     await player.previous();
     expect(player.currentIndex).toBe(0);
+    expect(mocks.switchTrack).toHaveBeenCalledTimes(2);
+    expect(mocks.switchTrack).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: '晴天', trackSeq: 2 }),
+    );
 
     mocks.disconnect.mockResolvedValue({
       ok: true,
@@ -298,6 +352,91 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
     await player.stopCasting();
     expect(mocks.disconnect).toHaveBeenCalledTimes(1);
     expect(player.isCasting).toBe(false);
+  });
+
+  it('auto-advances on native near-end and skips non-castable local tracks', async () => {
+    const player = usePlayerStore();
+    await player.hydrate();
+    const localSong: Song = { ...SONG, id: 'local-1', hash: '', title: '本地无损', resolvedUrl: 'content://media/external/audio/1' };
+    const thirdSong: Song = { ...SONG, id: 'song-3', hash: 'HASH3', title: '夜曲' };
+    player.queue = [SONG, localSong, thirdSong];
+    player.currentIndex = 0;
+    mocks.cast.mockResolvedValue({ ok: true, state: castState({ trackSeq: 0 }) });
+    mocks.resolvePlayableStream.mockImplementation(async (song: Song) => {
+      if (song.id === 'local-1') {
+        return { url: 'content://media/external/audio/1', quality: 'flac', sourceTag: '本地音乐', isUnblocked: false };
+      }
+      return {
+        url: `http://fs.youthandroid2.kugou.com/202612241200/hash/${song.id}.mp3`,
+        quality: '320',
+        sourceTag: '高品 320k',
+        isUnblocked: false,
+        headers: {},
+      };
+    });
+    expect(await player.startCasting(DEVICE)).toBe(true);
+    expect(mocks.mediaCommandHandlers.length).toBeGreaterThan(0);
+
+    mocks.mediaCommandHandlers[0]({ command: 'castAutoNext' });
+    await vi.waitFor(() => {
+      expect(player.currentIndex).toBe(2);
+    });
+    expect(mocks.switchTrack).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: '夜曲', trackSeq: 1 }),
+    );
+  });
+
+  it('restarts the same cast track on near-end in repeat-one mode', async () => {
+    const player = usePlayerStore();
+    await player.hydrate();
+    player.queue = [SONG];
+    player.currentIndex = 0;
+    player.playMode = 'repeat-one';
+    mocks.cast.mockResolvedValue({ ok: true, state: castState() });
+    mocks.resolvePlayableStream.mockResolvedValue({
+      url: 'http://fs.youthandroid2.kugou.com/202612241200/hash/track.mp3',
+      quality: '320',
+      sourceTag: '高品 320k',
+      isUnblocked: false,
+      headers: {},
+    });
+    expect(await player.startCasting(DEVICE)).toBe(true);
+    mocks.switchTrack.mockClear();
+
+    mocks.mediaCommandHandlers[0]({ command: 'castAutoNext' });
+    await vi.waitFor(() => {
+      expect(mocks.echoPlay).toHaveBeenCalled();
+    });
+    expect(player.currentIndex).toBe(0);
+    expect(mocks.switchTrack).not.toHaveBeenCalled();
+  });
+
+  it('syncs remote stop/pause phase and restores local timeline on device loss', async () => {
+    const player = usePlayerStore();
+    await player.hydrate();
+    player.queue = [SONG];
+    player.currentIndex = 0;
+    mocks.cast.mockResolvedValue({ ok: true, state: castState() });
+    mocks.resolvePlayableStream.mockResolvedValue({
+      url: 'http://fs.youthandroid2.kugou.com/202612241200/hash/track.mp3',
+      quality: '320',
+      sourceTag: '高品 320k',
+      isUnblocked: false,
+    });
+    expect(await player.startCasting(DEVICE)).toBe(true);
+
+    const listener = mocks.castStateListeners[0];
+    expect(typeof listener).toBe('function');
+    listener({ state: castState({ phase: 'stopped' }) });
+    expect(player.isCasting).toBe(true);
+    expect(player.isPlaying).toBe(false);
+    expect(player.castPhase).toBe('stopped');
+
+    listener({
+      state: castState({ casting: false, device: null, phase: 'error', errorCode: 'DEVICE_LOST', errorMessage: '投放设备已离线或连接中断，已退出投放' }),
+    });
+    expect(player.isCasting).toBe(false);
+    expect(player.castPhase).toBe('error');
   });
 });
 
@@ -361,5 +500,60 @@ describe('DLNA cast Phase 1 source contract guards', () => {
     expect(nowPlaying).toContain('data-np-cast-badge');
     expect(nowPlaying).toContain('v-if="dlnaSupported"');
     expect(nowPlaying).toContain('ui.openCastSheet()');
+  });
+});
+
+describe('DLNA cast Phase 2 queue, session mapping and recovery contracts', () => {
+  it('extends controller and plugin with track switch, near-end and network loss', () => {
+    const controller = read('android/app/src/main/java/com/xhd2005/puretone/player/DlnaCastController.kt');
+    expect(controller).toContain('suspend fun switchTrack');
+    expect(controller).toContain('fun onNearEnd');
+    expect(controller).toContain('suspend fun abortForNetworkLoss');
+    expect(controller).toContain('NOT_CASTING');
+    expect(controller).toContain('NETWORK_LOST');
+    expect(controller).toContain('NEAR_END_PLAYING_MS');
+    expect(controller).toContain('val trackSeq: Int = 0');
+
+    const plugin = read('android/app/src/main/java/com/xhd2005/puretone/plugins/DlnaCastPlugin.kt');
+    expect(plugin).toContain('fun switchTrack');
+    expect(plugin).toContain('trackSeq = call.getInt("trackSeq")');
+  });
+
+  it('maps cast playback to MediaSession and bypasses DSP in the service', () => {
+    const service = read('android/app/src/main/java/com/xhd2005/puretone/player/EchoPlaybackService.kt');
+    expect(service).toContain('private inner class CastSessionPlayer');
+    expect(service).toContain('dispatchCastPlaybackChanged');
+    expect(service).toContain('bridgeListener?.onMediaCommand("castAutoNext", null)');
+    expect(service).toContain('registerCastNetworkMonitor');
+    expect(service).toContain('abortForNetworkLoss');
+    expect(service).toContain('applyCastDspBypass');
+    expect(service).toContain('bypass || castModeActive');
+    expect(service).toContain('override fun getPlaybackState(): Int');
+    expect(service).toContain('override fun getMediaMetadata(): MediaMetadata');
+  });
+
+  it('drives cast queue, lyrics and transport controls from the frontend', () => {
+    const player = read('src/stores/player.ts');
+    expect(player).toContain('advanceCastQueue');
+    expect(player).toContain('castSwitchToIndex');
+    expect(player).toContain('handleCastTrackEnded');
+    expect(player).toContain("ev.command === 'castAutoNext'");
+    expect(player).toContain('syncLiveLyricLine(ev.currentTimeMs, true)');
+    expect(player).toContain('dlnaCast.switchTrack');
+
+    const bridge = read('src/native/dlnaCast.ts');
+    expect(bridge).toContain('switchTrack(request: DlnaCastRequest)');
+    expect(bridge).toContain('trackSeq?: number');
+
+    const sheet = read('src/components/DlnaCastSheet.vue');
+    expect(sheet).toContain('data-dlna-cast-prev');
+    expect(sheet).toContain('data-dlna-cast-next');
+
+    const effectSheet = read('src/components/AudioEffectSheet.vue');
+    expect(effectSheet).toContain('data-audio-cast-bypass');
+    expect(effectSheet).toContain('aes-cast-locked');
+    expect(effectSheet).not.toContain('oklch(');
+    expect(effectSheet).not.toContain(':where(');
+    expect(effectSheet).not.toContain('@layer');
   });
 });
