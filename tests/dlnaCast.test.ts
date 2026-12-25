@@ -16,8 +16,9 @@ const mocks = vi.hoisted(() => ({
   clearCachedResolvedStream: vi.fn(),
   echoPlay: vi.fn().mockResolvedValue(undefined),
   echoPause: vi.fn().mockResolvedValue(undefined),
+  localState: vi.fn().mockResolvedValue(null),
   echoLoad: vi.fn().mockResolvedValue(undefined),
-  mediaCommandHandlers: [] as Array<(ev: { command: string; positionMs?: number }) => void>,
+  mediaCommandHandlers: [] as Array<(ev: { command: string; positionMs?: number; trackSeq?: number }) => void>,
   castStateListeners: [] as Array<(ev: { state: any }) => void>,
 }));
 
@@ -93,7 +94,7 @@ vi.mock('@/native/echoPlayer', () => ({
     onExclusiveAudioStatus: vi.fn().mockResolvedValue(undefined),
     onAudioSpec: vi.fn().mockResolvedValue(undefined),
     getExclusiveAudioStatus: vi.fn().mockResolvedValue(null),
-    getState: vi.fn().mockResolvedValue(null),
+    getState: () => mocks.localState(),
     clearSleepTimer: vi.fn().mockResolvedValue(undefined),
     setSleepTimer: vi.fn().mockResolvedValue(undefined),
     fadeOutAndPause: vi.fn().mockResolvedValue(undefined),
@@ -108,6 +109,7 @@ import {
   normalizeUnicastTarget,
 } from '@/native/dlnaCast';
 import { usePlayerStore } from '@/stores/player';
+import { useStatsStore } from '@/stores/stats';
 
 const ROOT = path.resolve(__dirname, '..');
 const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -123,9 +125,9 @@ const SONG: Song = {
 };
 
 const DEVICE = {
-  id: 'http://192.168.23.5:8200/device/desc.xml',
-  name: 'Redmi音箱Play',
-  address: '192.168.23.5',
+  id: 'http://10.0.0.10:8200/device/desc.xml',
+  name: '客厅音箱',
+  address: '10.0.0.10',
   isTv: false,
 };
 
@@ -151,12 +153,17 @@ function castState(overrides: Record<string, unknown> = {}) {
 
 describe('DLNA cast native bridge helpers (Phase 1)', () => {
   it('normalizes unicast SSDP targets and rejects malformed input', () => {
-    expect(normalizeUnicastTarget('192.168.23.5')).toBe('192.168.23.5:1900');
-    expect(normalizeUnicastTarget(' 192.168.23.5:1900 ')).toBe('192.168.23.5:1900');
+    expect(normalizeUnicastTarget('10.0.0.10')).toBe('10.0.0.10:1900');
+    expect(normalizeUnicastTarget(' 10.0.0.10:1900 ')).toBe('10.0.0.10:1900');
     expect(normalizeUnicastTarget('http://192.168.1.50:8200/desc.xml')).toBe('192.168.1.50:8200');
     expect(normalizeUnicastTarget('')).toBe('');
     expect(normalizeUnicastTarget('not an ip')).toBe('');
     expect(normalizeUnicastTarget('192.168.1.50:99999')).toBe('');
+    for (const bad of ['8.8.8.8', '192.168.0.256', 'device.local', '127.0.0.1', '10.0.02.3', '172.32.0.1']) {
+      expect(normalizeUnicastTarget(bad)).toBe('');
+    }
+    expect(normalizeUnicastTarget('172.31.22.7')).toBe('172.31.22.7:1900');
+    expect(normalizeUnicastTarget('10.0.0.3:4444')).toBe('10.0.0.3:4444');
   });
 
   it('guesses cast MIME from URL extension first and rejects unsupported formats', () => {
@@ -216,12 +223,187 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
     }));
   });
 
+  async function castQueue() {
+    const player = usePlayerStore();
+    await player.hydrate();
+    player.queue = [SONG, { ...SONG, id: 'two', title: 'Second' }, { ...SONG, id: 'three', title: 'Third' }];
+    player.currentIndex = 0;
+    mocks.cast.mockResolvedValue({ ok: true, state: castState({ trackSeq: 0 }) });
+    mocks.resolvePlayableStream.mockResolvedValue({ url: 'https://cdn.example/item.mp3', quality: '320' });
+    expect(await player.startCasting(DEVICE)).toBe(true);
+    return player;
+  }
+
+  it('does not interrupt local playback on a rejected preflight probe', async () => {
+    const player = usePlayerStore();
+    player.queue = [SONG];
+    player.currentIndex = 0;
+    player.isPlaying = true;
+    player.currentTimeMs = 17_000;
+    mocks.resolvePlayableStream.mockResolvedValue({ url: 'https://cdn.example/item.mp3', quality: '320' });
+    mocks.cast.mockResolvedValue({ ok: false, state: castState({
+      phase: 'error', casting: false, device: null, errorMessage: '不可达',
+    }) });
+    expect(await player.startCasting(DEVICE)).toBe(false);
+    expect(player.isPlaying).toBe(true);
+    expect(player.currentTimeMs).toBe(17_000);
+    expect(mocks.echoPause).not.toHaveBeenCalled();
+  });
+
+  it('keeps the local timeline if the renderer rejects the initial connection', async () => {
+    const player = usePlayerStore();
+    await player.hydrate();
+    player.queue = [SONG];
+    player.currentIndex = 0;
+    player.currentTimeMs = 37_000;
+    mocks.resolvePlayableStream.mockResolvedValue({ url: 'https://cdn.example/item.mp3', quality: '320' });
+    mocks.cast.mockImplementationOnce(async () => {
+      mocks.castStateListeners[0]({ state: castState({ phase: 'connecting' }) });
+      return { ok: false, state: castState({ phase: 'error', casting: false, device: null }) };
+    });
+    expect(await player.startCasting(DEVICE)).toBe(false);
+    expect(player.currentTimeMs).toBe(37_000);
+    expect(player.isCasting).toBe(false);
+    expect(player.isBuffering).toBe(false);
+  });
+
+  it('ignores a late local snapshot after starting a cast and retains the local speed', async () => {
+    const player = usePlayerStore();
+    await player.hydrate();
+    player.queue = [SONG];
+    player.currentIndex = 0;
+    player.playbackSpeed = 1.5;
+    let resolve!: (state: unknown) => void;
+    mocks.localState.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+    const pending = player.reconcileNativeStateFromService();
+    mocks.cast.mockResolvedValueOnce({ ok: true, state: castState({ trackSeq: 0, positionMs: 1000 }) });
+    mocks.resolvePlayableStream.mockResolvedValue({ url: 'https://cdn.example/item.mp3', quality: '320' });
+    expect(await player.startCasting(DEVICE)).toBe(true);
+    resolve({ currentSongId: SONG.id, currentTimeMs: 85_000, isPlaying: false, trackSeq: 0 });
+    await pending;
+    expect(player.isPlaying).toBe(true);
+    expect(player.currentTimeMs).toBe(1000);
+    await player.setPlaybackSpeed(2);
+    expect(player.playbackSpeed).toBe(1.5);
+  });
+
+  it('selects a queue row on the renderer, keeps the queue and counts each play only once', async () => {
+    const count = vi.spyOn(useStatsStore(), 'recordSongPlay');
+    const player = await castQueue();
+    const queue = player.queue;
+    await player.playQueue(player.queue, 2);
+    expect(player.queue).toBe(queue);
+    expect(player.currentSong?.id).toBe('three');
+    expect(mocks.switchTrack).toHaveBeenCalledWith(expect.objectContaining({ songId: 'three' }));
+    await player.playQueue([SONG], 0);
+    expect(player.queue).toBe(queue);
+    expect(player.currentIndex).toBe(2);
+    expect(mocks.echoLoad).not.toHaveBeenCalled();
+    expect(count).toHaveBeenCalledTimes(2);
+    mocks.castStateListeners[0]({ state: castState({
+      casting: false, device: null, phase: 'idle', reloadLocal: true, resumeLocal: true,
+      positionMs: 8000, trackSeq: 1, songId: 'three',
+    }) });
+    await vi.waitFor(() => expect(mocks.echoLoad).toHaveBeenCalledTimes(1));
+    expect(count).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not restart repeat-one while a manual switch to another item is pending', async () => {
+    const player = await castQueue();
+    player.playMode = 'repeat-one';
+    let finish!: (stream: unknown) => void;
+    mocks.resolvePlayableStream.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const skip = player.next();
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+    mocks.mediaCommandHandlers[0]({ command: 'castAutoNext', trackSeq: 0 });
+    finish({ url: 'https://cdn.example/item.mp3', quality: '320' });
+    await skip;
+    expect(mocks.echoPlay).not.toHaveBeenCalled();
+    expect(player.currentSong?.id).toBe('two');
+  });
+
+  it('serializes manual skips and drops EOF queued during a slow manual resolution', async () => {
+    const player = await castQueue();
+    let finish!: (stream: unknown) => void;
+    mocks.resolvePlayableStream.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const first = player.next();
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+    mocks.mediaCommandHandlers[0]({ command: 'castAutoNext', trackSeq: 0 });
+    const second = player.next();
+    finish({ url: 'https://cdn.example/two.mp3', quality: '320' });
+    await Promise.all([first, second]);
+    expect(mocks.switchTrack.mock.calls.map(([req]) => req.songId)).toEqual(['two', 'three']);
+    expect(player.currentSong?.id).toBe('three');
+    expect(mocks.echoLoad).not.toHaveBeenCalled();
+  });
+
+  it('does not redirect a pending resolution or queued skip to a later cast session', async () => {
+    const player = await castQueue();
+    let finish!: (stream: unknown) => void;
+    mocks.resolvePlayableStream.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const skip = player.next();
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+    const queued = player.next();
+    mocks.castStateListeners[0]({ state: castState({ casting: false, phase: 'idle', device: null }) });
+    expect(await player.startCasting(DEVICE)).toBe(true);
+    finish({ url: 'https://cdn.example/two.mp3', quality: '320' });
+    await Promise.all([skip, queued]);
+    expect(mocks.switchTrack).not.toHaveBeenCalled();
+    expect(player.currentIndex).toBe(0);
+    expect(player.isCasting).toBe(true);
+  });
+
+  it('handles reorder and a paused disconnect while the switch response is in flight', async () => {
+    const player = await castQueue();
+    let confirm!: (res: unknown) => void;
+    mocks.switchTrack.mockImplementationOnce(() => new Promise((resolve) => { confirm = resolve; }));
+    const skip = player.next();
+    await vi.waitFor(() => expect(confirm).toBeTypeOf('function'));
+    player.reorderQueueItem(1, 2);
+    const ended = castState({
+      casting: false, phase: 'idle', device: null, trackSeq: 1,
+      reloadLocal: true, resumeLocal: false, positionMs: 0, songId: 'two',
+    });
+    mocks.castStateListeners[0]({ state: ended });
+    confirm({ ok: true, state: castState({ trackSeq: 1, songId: 'two' }) });
+    await skip;
+    mocks.castStateListeners[0]({ state: ended });
+    await vi.waitFor(() => expect(mocks.echoLoad).toHaveBeenCalledTimes(1));
+    expect(player.currentSong?.id).toBe('two');
+    expect(player.isCasting).toBe(false);
+    expect(mocks.echoLoad).toHaveBeenCalledWith(expect.objectContaining({
+      autoPlay: false, startPositionMs: 0, metadata: expect.objectContaining({ title: 'Second' }),
+    }));
+  });
+
+  it('does not resurrect a disconnected device on a late volume response', async () => {
+    const player = await castQueue();
+    let finish!: (res: unknown) => void;
+    mocks.setVolume.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const volume = player.setCastVolume(45);
+    mocks.castStateListeners[0]({ state: castState({ casting: false, device: null, phase: 'idle' }) });
+    finish({ ok: true, state: castState({ volume: 45 }) });
+    await volume;
+    expect(player.castVolume).toBe(-1);
+    expect(player.isCasting).toBe(false);
+  });
+
+  it('uses the confirmed remote song when reconciling instead of the paused local deck', async () => {
+    const player = await castQueue();
+    mocks.getState.mockResolvedValue(castState({ songId: 'three', trackSeq: 8, positionMs: 34_000, phase: 'paused' }));
+    await player.reconcileNativeStateFromService();
+    expect(player.currentSong?.id).toBe('three');
+    expect(player.currentTimeMs).toBe(34_000);
+    expect(player.isPlaying).toBe(false);
+    expect(mocks.echoLoad).not.toHaveBeenCalled();
+  });
+
   it('resolves a fresh direct URL and casts MIME/headers to the native plugin', async () => {
     const player = usePlayerStore();
     player.queue = [SONG];
     player.currentIndex = 0;
     mocks.resolvePlayableStream.mockResolvedValue({
-      url: 'http://fs.youthandroid2.kugou.com/202612241200/hash/track.mp3',
+      url: 'https://cdn.example/track.mp3',
       quality: '320',
       sourceTag: '高品 320k',
       isUnblocked: false,
@@ -242,7 +424,7 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
       expect.objectContaining({
         device: DEVICE,
         title: '晴天',
-        url: 'http://fs.youthandroid2.kugou.com/202612241200/hash/track.mp3',
+        url: 'https://cdn.example/track.mp3',
         mimeType: 'audio/mpeg',
         durationMs: 214000,
         headers: {},
@@ -250,7 +432,7 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
       }),
     );
     expect(player.isCasting).toBe(true);
-    expect(player.castTarget?.name).toBe('Redmi音箱Play');
+    expect(player.castTarget?.name).toBe('客厅音箱');
     expect(player.castPhase).toBe('playing');
     expect(player.castVolume).toBe(35);
     expect(player.isPlaying).toBe(true);
@@ -295,7 +477,7 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
     player.queue = [SONG];
     player.currentIndex = 0;
     mocks.resolvePlayableStream.mockResolvedValue({
-      url: 'http://fs.youthandroid2.kugou.com/202612241200/hash/trial.mp3',
+      url: 'https://cdn.example/trial.mp3',
       quality: '128',
       sourceTag: '试听片段',
       isUnblocked: false,
@@ -311,7 +493,7 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
     player.currentIndex = 0;
     mocks.cast.mockResolvedValue({ ok: true, state: castState() });
     mocks.resolvePlayableStream.mockResolvedValue({
-      url: 'http://fs.youthandroid2.kugou.com/202612241200/hash/track.mp3',
+      url: 'https://cdn.example/track.mp3',
       quality: '320',
       sourceTag: '高品 320k',
       isUnblocked: false,
@@ -367,7 +549,7 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
         return { url: 'content://media/external/audio/1', quality: 'flac', sourceTag: '本地音乐', isUnblocked: false };
       }
       return {
-        url: `http://fs.youthandroid2.kugou.com/202612241200/hash/${song.id}.mp3`,
+        url: `https://cdn.example/${song.id}.mp3`,
         quality: '320',
         sourceTag: '高品 320k',
         isUnblocked: false,
@@ -394,7 +576,7 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
     player.currentIndex = 0;
     mocks.cast.mockResolvedValue({ ok: true, state: castState({ trackSeq: 0 }) });
     mocks.resolvePlayableStream.mockResolvedValue({
-      url: 'http://fs.youthandroid2.kugou.com/202612241200/hash/track.mp3',
+      url: 'https://cdn.example/track.mp3',
       quality: '320',
       sourceTag: '高品 320k',
       isUnblocked: false,
@@ -408,7 +590,7 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
 
     player.currentTimeMs = 42_000;
     const listener = mocks.castStateListeners[0];
-    listener({ state: castState({ casting: false, device: null, phase: 'idle' }) });
+    listener({ state: castState({ casting: false, device: null, phase: 'idle', reloadLocal: true, resumeLocal: true, positionMs: 42_000 }) });
     await vi.waitFor(() => {
       expect(mocks.echoLoad).toHaveBeenCalled();
     });
@@ -431,7 +613,7 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
     player.currentIndex = 0;
     mocks.cast.mockResolvedValue({ ok: true, state: castState({ trackSeq: 0 }) });
     mocks.resolvePlayableStream.mockResolvedValue({
-      url: 'http://fs.youthandroid2.kugou.com/202612241200/hash/track.mp3',
+      url: 'https://cdn.example/track.mp3',
       quality: '320',
       sourceTag: '高品 320k',
       isUnblocked: false,
@@ -472,40 +654,22 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
     expect(player.currentTimeMs).toBe(0);
   });
 
-  it('restarts the new track once when renderer reports EOF right after switching', async () => {
+  it('ignores stale EOF events and honors a user seek to the new track end', async () => {
     const player = usePlayerStore();
     await player.hydrate();
-    const secondSong: Song = { ...SONG, id: 'song-2', title: '七里香' };
-    player.queue = [SONG, secondSong];
+    player.queue = [SONG, { ...SONG, id: 'song-2', title: '第二首' }];
     player.currentIndex = 0;
     mocks.cast.mockResolvedValue({ ok: true, state: castState({ trackSeq: 0 }) });
-    mocks.resolvePlayableStream.mockResolvedValue({
-      url: 'http://fs.youthandroid2.kugou.com/202612241200/hash/track.mp3',
-      quality: '320',
-      sourceTag: '高品 320k',
-      isUnblocked: false,
-      headers: {},
-    });
-    expect(await player.startCasting(DEVICE)).toBe(true);
+    mocks.resolvePlayableStream.mockResolvedValue({ url: 'https://cdn.example/track.mp3', quality: '320' });
+    await player.startCasting(DEVICE);
     await player.next();
-    expect(player.currentIndex).toBe(1);
+    mocks.mediaCommandHandlers[0]({ command: 'castAutoNext', trackSeq: 0 });
+    await player.seek(player.durationMs);
     expect(mocks.switchTrack).toHaveBeenCalledTimes(1);
-    player.currentTimeMs = player.durationMs;
-    mocks.echoPlay.mockClear();
-
-    mocks.mediaCommandHandlers[0]({ command: 'castAutoNext' });
-    await vi.waitFor(() => {
-      expect(mocks.echoPlay).toHaveBeenCalled();
-    });
-    expect(player.currentIndex).toBe(1);
-    expect(mocks.switchTrack).toHaveBeenCalledTimes(1);
-
-    // A second EOF for the same track must advance normally (never loop).
-    player.currentTimeMs = player.durationMs;
-    mocks.mediaCommandHandlers[0]({ command: 'castAutoNext' });
-    await vi.waitFor(() => {
-      expect(mocks.switchTrack).toHaveBeenCalledTimes(2);
-    });
+    mocks.mediaCommandHandlers[0]({ command: 'castAutoNext', trackSeq: 1 });
+    await vi.waitFor(() => expect(player.currentIndex).toBe(0));
+    expect(mocks.switchTrack).toHaveBeenCalledTimes(2);
+    expect(mocks.echoPlay).not.toHaveBeenCalled();
   });
 
   it('restarts the same cast track on near-end in repeat-one mode', async () => {
@@ -516,7 +680,7 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
     player.playMode = 'repeat-one';
     mocks.cast.mockResolvedValue({ ok: true, state: castState() });
     mocks.resolvePlayableStream.mockResolvedValue({
-      url: 'http://fs.youthandroid2.kugou.com/202612241200/hash/track.mp3',
+      url: 'https://cdn.example/track.mp3',
       quality: '320',
       sourceTag: '高品 320k',
       isUnblocked: false,
@@ -540,7 +704,7 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
     player.currentIndex = 0;
     mocks.cast.mockResolvedValue({ ok: true, state: castState() });
     mocks.resolvePlayableStream.mockResolvedValue({
-      url: 'http://fs.youthandroid2.kugou.com/202612241200/hash/track.mp3',
+      url: 'https://cdn.example/track.mp3',
       quality: '320',
       sourceTag: '高品 320k',
       isUnblocked: false,
@@ -568,7 +732,8 @@ describe('DLNA cast Phase 1 source contract guards', () => {
     expect(manifest).toContain('tools:overrideLibrary="com.hchen.superlyricapi,com.yinnho.upnpcast"');
 
     const nsc = read('android/app/src/main/res/xml/network_security_config.xml');
-    expect(nsc).toContain('<base-config cleartextTrafficPermitted="true">');
+    expect(nsc).toContain('<base-config cleartextTrafficPermitted="false">');
+    expect(nsc).toContain('<domain includeSubdomains="false">dlna.invalid</domain>');
 
     const controller = read('android/app/src/main/java/com/xhd2005/puretone/player/DlnaCastController.kt');
     expect(controller).toContain('UNSUPPORTED_ANDROID');
@@ -655,13 +820,13 @@ describe('DLNA cast Phase 2 queue, session mapping and recovery contracts', () =
     const service = read('android/app/src/main/java/com/xhd2005/puretone/player/EchoPlaybackService.kt');
     expect(service).toContain('private inner class CastSessionPlayer');
     expect(service).toContain('dispatchCastPlaybackChanged');
-    expect(service).toContain('bridgeListener?.onMediaCommand("castAutoNext", null)');
+    expect(service).toContain('bridgeListener?.onMediaCommand("castAutoNext", null, state.trackSeq)');
     expect(service).toContain('registerCastNetworkMonitor');
     expect(service).toContain('abortForNetworkLoss');
     expect(service).toContain('applyCastDspBypass');
     expect(service).toContain('bypass || castModeActive');
-    expect(service).toContain('castDidSwitchTrack');
-    expect(service).toContain('castLastPositionMs');
+    expect(service).toContain('state.reloadLocal');
+    expect(service).toContain('state.resumeLocal');
     expect(service).toContain('override fun getPlaybackState(): Int');
     expect(service).toContain('override fun getMediaMetadata(): MediaMetadata');
   });

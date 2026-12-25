@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { Icon } from '@iconify/vue';
 import iconCast from '@iconify/icons-tabler/cast';
 import iconX from '@iconify/icons-tabler/x';
@@ -25,7 +25,8 @@ const busyDeviceId = ref('');
 const disconnecting = ref(false);
 const manualIp = ref('');
 const manualError = ref('');
-const volumeUi = ref(0);
+const volumeDraft = ref<number | null>(null);
+const volumeUi = computed(() => volumeDraft.value ?? player.castVolume);
 
 const bodyScrollRef = ref<HTMLElement | null>(null);
 const dragSheet = useDraggableSheet({
@@ -60,10 +61,9 @@ const castDotClass = computed(() =>
       ? 'bg-[#38bdf8] animate-pulse'
       : 'bg-[#ff9500]',
 );
-let volumeTimer: ReturnType<typeof setTimeout> | null = null;
 
 async function runSearch(unicastTargets: string[] = []) {
-  if (searching.value || player.isCasting) return;
+  if (searching.value || player.isCasting || busyDeviceId.value) return;
   if (unicastTargets.length > 0) devices.value = [];
   searching.value = true;
   searchError.value = '';
@@ -73,11 +73,8 @@ async function runSearch(unicastTargets: string[] = []) {
       unicastTargets,
     });
     if (res.errorMessage) searchError.value = res.errorMessage;
-    if (res.devices?.length) {
-      const merged = new Map(devices.value.map((d) => [d.id, d]));
-      for (const device of res.devices) merged.set(device.id, device);
-      devices.value = Array.from(merged.values());
-    }
+    // Native search replaces its device registry. Old entries are no longer selectable.
+    devices.value = res.devices || [];
   } finally {
     searching.value = false;
     hasSearched.value = true;
@@ -85,7 +82,7 @@ async function runSearch(unicastTargets: string[] = []) {
 }
 
 async function discoverManual() {
-  if (searching.value || player.isCasting) return;
+  if (searching.value || player.isCasting || busyDeviceId.value) return;
   const target = normalizeUnicastTarget(manualIp.value);
   if (!target) {
     manualError.value = '请输入正确的设备 IP（例如 192.168.1.50）';
@@ -119,24 +116,12 @@ async function handleDisconnect() {
   }
 }
 
-function onVolumeInput(event: Event) {
-  const value = Math.max(0, Math.min(100, Number((event.target as HTMLInputElement).value) || 0));
-  volumeUi.value = value;
-  if (volumeTimer) clearTimeout(volumeTimer);
-  volumeTimer = setTimeout(() => {
-    volumeTimer = null;
-    void player.setCastVolume(value);
-  }, 180);
-}
-
+// Show the draft while dragging. Commit once on release, with no delayed write
+// that could leak into a later cast session.
 function onVolumeCommit(event: Event) {
-  const value = Math.max(0, Math.min(100, Number((event.target as HTMLInputElement).value) || 0));
-  volumeUi.value = value;
-  if (volumeTimer) {
-    clearTimeout(volumeTimer);
-    volumeTimer = null;
-  }
-  void player.setCastVolume(value);
+  const volume = Number((event.target as HTMLInputElement).value);
+  volumeDraft.value = null;
+  if (volume !== player.castVolume) void player.setCastVolume(volume);
 }
 
 function closeSheet() {
@@ -144,17 +129,9 @@ function closeSheet() {
 }
 
 watch(
-  () => player.castVolume,
-  (value) => {
-    if (volumeTimer) return;
-    if (typeof value === 'number' && value >= 0) volumeUi.value = value;
-  },
-  { immediate: true },
-);
-
-watch(
   () => player.isCasting,
   (now, before) => {
+    volumeDraft.value = null;
     if (before && !now && ui.castSheetOpen && (player.castPhase === 'idle' || player.castPhase === 'error')) {
       devices.value = [];
       hasSearched.value = false;
@@ -166,13 +143,6 @@ watch(
 onMounted(() => {
   if (player.isCasting) return;
   void runSearch();
-});
-
-onUnmounted(() => {
-  if (volumeTimer) {
-    clearTimeout(volumeTimer);
-    volumeTimer = null;
-  }
 });
 </script>
 
@@ -276,7 +246,7 @@ onUnmounted(() => {
                     <span>设备音量</span>
                   </div>
                   <span class="text-[12px] font-semibold tabular-nums text-[var(--text-secondary)]">
-                    {{ volumeUi }}%
+                    {{ volumeUi < 0 ? '未知' : volumeUi + '%' }}
                   </span>
                 </div>
                 <input
@@ -285,10 +255,11 @@ onUnmounted(() => {
                   max="100"
                   step="1"
                   class="dlna-volume-range w-full"
-                  :value="volumeUi"
+                  :value="Math.max(0, volumeUi)"
+                  :disabled="disconnecting || player.castPhase === 'connecting'"
                   aria-label="设备音量"
                   data-dlna-cast-volume
-                  @input="onVolumeInput"
+                  @input="volumeDraft = Number(($event.target as HTMLInputElement).value)"
                   @change="onVolumeCommit"
                 />
               </div>
