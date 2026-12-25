@@ -47,14 +47,13 @@ def resolve(hash_, album_id, quality):
     try:
         d = api_get("/song/url?" + q)
     except Exception as e:
-        return {"ok": False, "err": str(e)[:120]}
+        return {"ok": False, "err": type(e).__name__}
     urls = d.get("url") or []
     if not urls:
-        return {"ok": False, "err": json.dumps(d, ensure_ascii=False)[:160]}
+        return {"ok": False, "err": "no media URL"}
     return {
         "ok": True,
         "url": urls[0],
-        "urls": urls,
         "ext": (d.get("extName") or ""),
         "fileSize": d.get("fileSize"),
         "bitrate": d.get("bitrate"),
@@ -81,7 +80,7 @@ def probe_http(url, timeout=12):
     except urllib.error.HTTPError as e:
         return {"status": e.code, "error": e.reason}
     except Exception as e:
-        return {"status": None, "error": str(e)[:100]}
+        return {"status": None, "error": type(e).__name__}
 
 
 KEYWORDS = [
@@ -100,7 +99,7 @@ def run_single():
         r = resolve(h, it.get("AlbumID"), q)
         print("==", q, r.get("ok"), r.get("ext"), r.get("fileSize"), r.get("bitrate"), r.get("duration"), r.get("err", ""))
         if r.get("ok"):
-            print("   url:", r["url"][:130])
+            print("   host:", urllib.parse.urlsplit(r["url"]).hostname)
             print("   http:", probe_http(r["url"]))
 
 
@@ -111,7 +110,7 @@ def run_batch():
         try:
             items = search(kw, n)
         except Exception as e:
-            print("SEARCH FAIL", kw, e)
+            print("SEARCH FAIL", kw, type(e).__name__)
             continue
         for it in items:
             key = it.get("FileHash")
@@ -139,7 +138,7 @@ def run_batch():
                     u = r["url"]
                     h2 = probe_http(u)
                     qrec.update({
-                        "url": u,
+                        "host": urllib.parse.urlsplit(u).hostname,
                         "ext": r.get("ext"),
                         "fileSize": r.get("fileSize"),
                         "http": h2,
@@ -165,8 +164,9 @@ def run_batch():
                 flush=True,
             )
     dest = HERE.parent / "data" / "kugou_batch_results.json"
+    dest.parent.mkdir(exist_ok=True)
     dest.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
-    print("TOTAL", len(out), "->", dest)
+    print("TOTAL", len(out))
 
 
 if __name__ == "__main__":

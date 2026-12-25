@@ -1,22 +1,17 @@
 #!/usr/bin/env python3
-"""Query a DLNA MediaRenderer (MiAir) over raw SOAP: protocol info, transport, position, volume.
-
-Usage:
-  RENDERER_BASE=http://192.168.23.5:8200/device/<udn> python renderer_probe.py [proto]
-"""
+"""Query the renderer selected by RENDERER_BASE. No track URLs or metadata are logged."""
 import os
 import re
 import sys
 import urllib.error
 import urllib.request
 
-BASE = os.environ.get(
-    "RENDERER_BASE",
-    "http://192.168.23.5:8200/device/28155b49-1f1d-573d-a905-fb457eb887e5",
-)
+BASE = os.environ.get("RENDERER_BASE", "").rstrip("/")
 
 
 def soap(service, action, body=""):
+    if not BASE:
+        raise SystemExit("Set RENDERER_BASE to the service base of your test renderer")
     svc = "urn:schemas-upnp-org:service:%s:1" % service
     env = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -47,7 +42,8 @@ def find(pattern, text):
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "proto":
-        print(soap("ConnectionManager", "GetProtocolInfo"))
+        code, out = soap("ConnectionManager", "GetProtocolInfo")
+        print("protocols", code, find(r"<(Source|Sink)>(.*?)</\1>", out))
         sys.exit(0)
     code, out = soap("AVTransport", "GetTransportInfo")
     print("transport", code, find(r"<CurrentTransportState>(.*?)</CurrentTransportState>", out))
@@ -58,4 +54,4 @@ if __name__ == "__main__":
     code, out = soap("AVTransport", "GetDeviceCapabilities")
     print("caps", code, find(r"<(PlayMedia|RecMedia|RecQualityModes)>(.*?)</\1>", out))
     code, out = soap("AVTransport", "GetMediaInfo")
-    print("media", code, find(r"<(CurrentURI|CurrentURIMetaData|MediaDuration|NrTracks)>(.*?)</\1>", out))
+    print("media", code, find(r"<(MediaDuration|NrTracks)>(.*?)</\1>", out))
