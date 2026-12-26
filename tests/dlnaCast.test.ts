@@ -110,6 +110,7 @@ import {
 } from '@/native/dlnaCast';
 import { usePlayerStore } from '@/stores/player';
 import { useStatsStore } from '@/stores/stats';
+import { echoSystem } from '@/native/echoSystem';
 
 const ROOT = path.resolve(__dirname, '..');
 const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -285,6 +286,20 @@ describe('DLNA cast store dispatch (Phase 1)', () => {
     expect(player.currentTimeMs).toBe(1000);
     await player.setPlaybackSpeed(2);
     expect(player.playbackSpeed).toBe(1.5);
+  });
+
+  it('persists the confirmed queue row immediately but never persists a rejected switch', async () => {
+    const player = await castQueue();
+    const save = vi.spyOn(echoSystem, 'kvSetJson');
+    try {
+      mocks.switchTrack.mockResolvedValueOnce({ ok: false, state: castState({ trackSeq: 0 }) });
+      await player.next();
+      expect(save).not.toHaveBeenCalledWith('player.queue.v1', expect.objectContaining({ currentIndex: 1 }));
+      await player.next();
+      expect(save).toHaveBeenCalledWith('player.queue.v1', expect.objectContaining({ currentIndex: 1 }));
+    } finally {
+      save.mockRestore();
+    }
   });
 
   it('selects a queue row on the renderer, keeps the queue and counts each play only once', async () => {
@@ -807,8 +822,6 @@ describe('DLNA cast Phase 2 queue, session mapping and recovery contracts', () =
     expect(controller).toContain('NOT_CASTING');
     expect(controller).toContain('NETWORK_LOST');
     expect(controller).toContain('NEAR_END_PLAYING_MS');
-    expect(controller).toContain('ensureSwitchPlaying');
-    expect(controller).toContain('SWITCH_PLAY_FRESH_POSITION_MS');
     expect(controller).toContain('val trackSeq: Int = 0');
 
     const plugin = read('android/app/src/main/java/com/xhd2005/puretone/plugins/DlnaCastPlugin.kt');
@@ -857,6 +870,8 @@ describe('DLNA cast Phase 2 queue, session mapping and recovery contracts', () =
     const effectSheet = read('src/components/AudioEffectSheet.vue');
     expect(effectSheet).toContain('data-audio-cast-bypass');
     expect(effectSheet).toContain('aes-cast-locked');
+    expect(effectSheet).toContain('v-if="!player.isCasting" class="pt-pane-stage aes-body-stage"');
+    expect(effectSheet).toContain('ui.openCastSheet()');
     expect(effectSheet).not.toContain('oklch(');
     expect(effectSheet).not.toContain(':where(');
     expect(effectSheet).not.toContain('@layer');

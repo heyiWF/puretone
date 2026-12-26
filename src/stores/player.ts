@@ -2397,7 +2397,7 @@ export const usePlayerStore = defineStore('player', () => {
     void loadLyrics(song);
     pushRecent(song);
     statsStore.recordSongPlay(song);
-    void persistQueue();
+    if (!castTarget.value) void persistQueue();
     void echoPlayer.setFavoriteState(isCurrentFavorite.value);
     void echoPlayer.setPlayModeState(playMode.value);
     settingsStore.syncEqToNative?.();
@@ -2962,6 +2962,7 @@ export const usePlayerStore = defineStore('player', () => {
       beginTrack(song, stream, autoAdvance);
       applyDlnaCastState(res.state);
       syncNativeContextAndCatalog(true);
+      void flushPersistQueueNow();
       return true;
     } catch (err) {
       if (!autoAdvance) showCastErrorOnce(err instanceof Error ? err.message : '切换投放曲目失败，请稍后重试');
